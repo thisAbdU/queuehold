@@ -185,6 +185,7 @@ export async function runWorker(
 
   await stage('housekeeping', async () => {
     summary.operationsClosed = await db.scalar<number>('close_settled_operations', {})
+    await db.scalar<number>('prune_rate_limits', {})
   })
 
   await stage('notifications', async () => {

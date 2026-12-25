@@ -56,6 +56,13 @@ Date: 2026-12-25.
 | 5 | Documentation | ~0h 10m | |
 | 5 | **Human review checkpoint — verification evidence** | *pending* | |
 
-**Phase 0–5 assistant time so far: ~5h 34m.**
+| 6 | Independent review — probing trust boundaries, locks, webhook paths | ~0h 18m | 6 findings, none manufactured |
+| 6 | Fixes and regression tests, each shown to fail pre-fix | ~0h 16m | |
+| 6 | Correcting the Phase 5 record (REV-2) | ~0h 05m | |
+| 6 | Documentation | ~0h 08m | |
+| 6 | **Human review checkpoint — review findings** | *pending* | |
 
-Phase 6 (independent code review) is not yet started and has no recorded time.
+**Phase 0–6 assistant time so far: ~6h 21m.**
+
+These remain assistant wall-clock figures and still need Abdulfetah's own attended-time
+confirmation before the final report.

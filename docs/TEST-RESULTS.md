@@ -468,14 +468,22 @@ supabase            : reservation = SOLD | payment = succeeded | captured = 1890
 RECONCILES          : YES
 ```
 
-**Expired authorisation → cancellation at Stripe → jacket released:**
+**Deadline passes, then the card is authorised → hold voided, no money taken:**
+
+> Corrected during Phase 6. The original version of this check authorised *then* expired,
+> which races the webhook's backup capture path and passed non-deterministically — see
+> REV-2 in `docs/AI-REVIEW.md`. The ordering below is deterministic and proves the harder
+> case: a real card hold placed **after** the deadline, which must never become a charge.
+> Three consecutive runs, all passing.
 
 ```
-authorised          : stripe status = requires_capture | hold = 18900
+deadline            : moved into the past before any authorisation
+authorised anyway   : stripe status = requires_capture | real hold on the card = 18900
+after the webhook   : reservation = HELD        (capture refused, not CAPTURING)
 worker              : {"claimed":1,"expired":1,"quarantined":0}  reallocated = 1
 after cancellation  : stripe status = canceled | amount_received = 0
 stripe charge       : captured = false | amount_captured = 0
-supabase            : reservation = EXPIRED | payment = canceled | jacket reallocated to position 4
+supabase            : reservation = EXPIRED | payment = canceled | jacket → position 4
 NO MONEY TAKEN      : YES
 ```
 
@@ -527,6 +535,53 @@ confirm with Klarna  -> REJECTED: The PaymentMethod provided (klarna) is not all
                         for this PaymentIntent.
 intent status after  : requires_payment_method  (unchanged, still card-payable)
 ```
+
+---
+
+## Phase 6 — independent review
+
+```
+$ npm run lint       (clean)
+$ npm run typecheck  (clean)
+$ npm test
+ Test Files  8 passed (8)
+      Tests  133 passed (133)      ← 129 + 4 new regression tests
+$ E2E_REAL_STRIPE=1 npx playwright test
+  23 passed
+$ node scripts/verify-stripe.mjs
+  RECONCILES     : YES
+  NO MONEY TAKEN : YES             ← ×3 consecutive runs
+```
+
+Six findings, all reproduced before being fixed. Each fix carries a regression test that
+was **run against the original code and seen to fail**:
+
+| | severity | caught by |
+|---|---|---|
+| REV-1 rate limiting bypassable via `X-Forwarded-For` | high | 12 forged headers → 12 buckets |
+| REV-2 Phase 5's expiry evidence came from a racy script | high | re-running it; it failed |
+| REV-3 `client_secret` stored in `stripe_events.payload` | medium | `payload ~ 'pi_.*_secret_'` |
+| REV-4 missing `amount_received` assumed to be the full price | medium | new test, fails pre-fix |
+| REV-5 privilege tests could pass while checking nothing | medium | reading them adversarially |
+| REV-6 private link disclosed `customer_email` unnecessarily | low | diffing response vs page usage |
+
+Verification of the fixes:
+
+```
+REV-1  140 requests, 140 forged X-Forwarded-For values
+       → 1 bucket, 120 × 200, 20 × 429
+
+REV-3  select payload::text ~ 'pi_[A-Za-z0-9]+_secret_' → stripped (payload otherwise intact)
+
+REV-4  pre-fix: expected { status: 'processed' } to deeply equal { status: 'quarantined' }
+       post-fix: passes
+
+REV-6  GET /checkout → 12 fields, customer_email absent
+```
+
+Examined and found sound, recorded so the silence is deliberate: lock ordering (no cycle
+constructible), privilege escalation (non-admin reads empty — now tested), double capture
+via the webhook backup path, misdirected PaymentIntents, and overselling.
 
 ---
 

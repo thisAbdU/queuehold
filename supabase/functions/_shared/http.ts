@@ -26,10 +26,21 @@ export function preflight(req: Request): Response | null {
   return req.method === 'OPTIONS' ? new Response('ok', { headers: corsHeaders }) : null
 }
 
-/** Best-effort caller identity for rate limiting. Never used for authorisation. */
+/**
+ * Caller identity for rate limiting. Never used for authorisation.
+ *
+ * X-Forwarded-For is `client, proxy1, proxy2…`, and ANY of the leading entries can be
+ * invented by the caller. Reading the first entry -- the obvious-looking choice -- makes
+ * the rate limiter free to bypass: send a different value each request and every request
+ * gets its own bucket. Verified: twelve requests from one machine produced twelve buckets.
+ *
+ * The LAST entry is the one appended by our own gateway from the real socket address, so
+ * that is the only part a caller cannot forge.
+ */
 export function callerKey(req: Request): string {
   const forwarded = req.headers.get('x-forwarded-for')
-  return forwarded?.split(',')[0]?.trim() || req.headers.get('cf-connecting-ip') || 'unknown'
+  const hops = forwarded?.split(',').map((h) => h.trim()).filter(Boolean) ?? []
+  return hops[hops.length - 1] || req.headers.get('cf-connecting-ip') || 'unknown'
 }
 
 export async function withinRateLimit(

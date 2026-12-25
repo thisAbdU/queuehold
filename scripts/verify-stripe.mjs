@@ -67,22 +67,38 @@ console.log('supabase            : reservation =', dbA.state, '| payment =', dbA
 console.log('RECONCILES          :', ch.amount_captured === dbA.amount_captured_minor
   && pi.status === 'succeeded' && dbA.state === 'SOLD' ? 'YES' : 'NO ***')
 
-// ---- B: authorise, let it lapse, worker cancels, reconcile ----
-line('3. Expired authorisation -> cancellation at Stripe -> jacket released')
+// ---- B: the deadline passes, THEN the customer authorises. Nothing may be captured. ----
+//
+// Ordering matters and this script got it wrong at first. Authorising while a reservation
+// is still valid fires a real payment_intent.amount_capturable_updated, and the webhook's
+// backup capture path correctly captures it immediately -- so "authorise, then expire"
+// is a race the script loses whenever webhooks are flowing. Expiring first is both
+// deterministic and the case actually worth proving: a real card hold that must never
+// become a charge.
+line('3. Deadline passes, then the card is authorised -> hold voided, no money taken')
+await db.query(`update public.reservations set expires_at = now() - interval '1 second' where id=$1`,[res[1].id])
+console.log('deadline            : moved into the past before any authorisation')
 await stripe.paymentIntents.confirm(res[1].pi, { payment_method:'pm_card_visa', return_url:'http://localhost:5173' })
 let piB = await stripe.paymentIntents.retrieve(res[1].pi)
-console.log('authorised          : stripe status =', piB.status, '| hold =', piB.amount_capturable)
-await db.query(`update public.reservations set expires_at = now() - interval '1 second' where id=$1`,[res[1].id])
+console.log('authorised anyway   : stripe status =', piB.status, '| real hold on the card =', piB.amount_capturable)
+
+// Give the real webhook time to arrive and be refused, then let the worker close it out.
+await new Promise(r => setTimeout(r, 6000))
+const { rows: [mid] } = await db.query('select state from public.reservations where id=$1',[res[1].id])
+console.log('after the webhook   : reservation =', mid.state, '(capture must have been refused)')
+
 const worker = await (await fetch(`${F}/worker`,{method:'POST',headers:{'x-worker-secret':env.WORKER_SECRET}})).json()
 console.log('worker              :', JSON.stringify(worker.expirations), 'reallocated =', worker.reallocated)
 piB = await stripe.paymentIntents.retrieve(res[1].pi, { expand:['latest_charge'] })
 console.log('after cancellation  : stripe status =', piB.status, '| amount_received =', piB.amount_received)
 if (piB.latest_charge) console.log('stripe charge       : captured =', piB.latest_charge.captured,
-  '| status =', piB.latest_charge.status, '| amount_captured =', piB.latest_charge.amount_captured)
+  '| amount_captured =', piB.latest_charge.amount_captured)
 const { rows: [dbB] } = await db.query(`select r.state, p.status, u.state unit
   from public.reservations r join public.payments p on p.reservation_id=r.id
   join public.inventory_units u on u.id=r.inventory_unit_id where r.id=$1`,[res[1].id])
 console.log('supabase            : reservation =', dbB.state, '| payment =', dbB.status, '| jacket =', dbB.unit)
-console.log('NO MONEY TAKEN      :', piB.status==='canceled' && piB.amount_received===0 ? 'YES' : 'NO ***')
+const ok = piB.status === 'canceled' && piB.amount_received === 0 && dbB.state === 'EXPIRED'
+console.log('NO MONEY TAKEN      :', ok ? 'YES' : 'NO ***')
+if (!ok) process.exitCode = 1
 
 await db.end()

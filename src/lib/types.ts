@@ -110,5 +110,4 @@ export interface PublicReservation {
   client_secret: string | null
   payment_status: PaymentStatus | null
   customer_name: string
-  customer_email: string
 }

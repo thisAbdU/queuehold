@@ -247,6 +247,16 @@ describe('database-enforced invariants', () => {
   })
 
   it('denies anonymous and authenticated roles any direct table access', async () => {
+    // Positive control first. An absence-only assertion passes just as happily when the
+    // query is wrong as when the system is right, so prove the query can see something
+    // before trusting it to see nothing.
+    const expectedReads = await rows<{ table_name: string }>(
+      db,
+      `select table_name from information_schema.role_table_grants
+        where table_schema = 'public' and grantee = 'authenticated' and privilege_type = 'SELECT'`,
+    )
+    expect(expectedReads.length).toBeGreaterThan(5)
+
     const leaks = await rows<{ table_name: string; grantee: string; privilege_type: string }>(
       db,
       `select table_name, grantee, privilege_type
@@ -266,12 +276,46 @@ describe('database-enforced invariants', () => {
   })
 
   it('leaves row level security enabled on every table', async () => {
+    const all = await rows<{ tablename: string }>(
+      db,
+      `select tablename from pg_tables where schemaname = 'public'`,
+    )
+    expect(all.length).toBeGreaterThan(10) // positive control: the query sees the schema
+
     const unprotected = await rows<{ tablename: string }>(
       db,
       `select tablename from pg_tables
         where schemaname = 'public' and rowsecurity = false`,
     )
     expect(unprotected).toEqual([])
+  })
+
+  it('shows an authenticated non-administrator nothing at all', async () => {
+    // RLS being *enabled* is not the same as the policies being *right*. Impersonate a
+    // signed-in user who is not in admin_users and confirm every table reads empty.
+    await restockAndActivate(db, 1)
+    const intruder = '00000000-0000-4000-8000-00000000beef'
+
+    for (const table of ['reservations', 'notifications', 'payments', 'customers', 'audit_logs']) {
+      await db.query('begin')
+      await db.query(`set local role authenticated`)
+      await db.query(`select set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: intruder, role: 'authenticated' }),
+      ])
+      const visible = await rows(db, `select * from public.${table}`)
+      await db.query('rollback')
+      expect({ table, rows: visible.length }).toEqual({ table, rows: 0 })
+    }
+
+    // Positive control: the administrator does see the same rows.
+    await db.query('begin')
+    await db.query(`set local role authenticated`)
+    await db.query(`select set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: '00000000-0000-4000-8000-0000000000ad', role: 'authenticated' }),
+    ])
+    const asAdmin = await rows(db, 'select * from public.reservations')
+    await db.query('rollback')
+    expect(asAdmin.length).toBe(1)
   })
 
   it('leaves anonymous callers with no executable function at all', async () => {

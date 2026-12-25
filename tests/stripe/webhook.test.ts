@@ -248,6 +248,63 @@ describe('Stripe webhooks', () => {
     })
   })
 
+  describe('amounts the event does not state', () => {
+    it('quarantines a succeeded event with no amount_received rather than assuming the full price', async () => {
+      const id = live[0]!.reservation_id
+      const intentId = await paymentIntentFor(client, id)
+      provider.authorize(intentId)
+      await db.call('claim_payment_capture', { p_reservation_id: id })
+
+      // An event that says "succeeded" but never says how much. Substituting the expected
+      // amount here would record a full sale for what might be a partial capture.
+      const event = intentEvent('payment_intent.succeeded', intentId, { status: 'succeeded' })
+      delete (event.data.object as { amount_received?: number }).amount_received
+
+      const outcome = await handleStripeEvent(db, provider, event)
+      expect(outcome).toEqual({ status: 'quarantined', detail: 'missing_amount_received' })
+      expect(await reservationState(client, id)).toBe('QUARANTINED')
+      expect(await ledger(client)).toMatchObject({ sold: 0, captured: 0 })
+    })
+
+    it('still records a sale when the event does state the amount', async () => {
+      const id = live[0]!.reservation_id
+      const intentId = await paymentIntentFor(client, id)
+      provider.authorize(intentId)
+      await db.call('claim_payment_capture', { p_reservation_id: id })
+      provider.setStatus(intentId, 'succeeded')
+
+      const outcome = await handleStripeEvent(
+        db,
+        provider,
+        intentEvent('payment_intent.succeeded', intentId, {
+          status: 'succeeded',
+          amount_received: PRICE_MINOR,
+        }),
+      )
+      expect(outcome.detail).toBe('sale:sold')
+      expect(await ledger(client)).toMatchObject({ sold: 1, captured: PRICE_MINOR })
+    })
+  })
+
+  describe('event payloads must not carry payment credentials', () => {
+    it('strips the PaymentIntent client secret before storing an event', async () => {
+      const intentId = await paymentIntentFor(client, live[0]!.reservation_id)
+      const event = intentEvent('payment_intent.created', intentId)
+      ;(event.data.object as Record<string, unknown>).client_secret = `${intentId}_secret_leaked`
+
+      await handleStripeEvent(db, provider, event)
+
+      const stored = await one<{ payload: string }>(
+        client,
+        'select payload::text as payload from public.stripe_events where id = $1',
+        [event.id],
+      )
+      expect(stored.payload).not.toContain('_secret_')
+      // ...while leaving the rest of the event intact.
+      expect(stored.payload).toContain(intentId)
+    })
+  })
+
   describe('idempotency', () => {
     it('treats a redelivered event id as a duplicate and does no work', async () => {
       const id = live[0]!.reservation_id

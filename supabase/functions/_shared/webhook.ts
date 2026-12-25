@@ -182,10 +182,22 @@ async function apply(
     // Capture completed. Record the sale; finalize_sale re-verifies everything and is
     // idempotent, so a redelivery or an out-of-order arrival changes nothing.
     case 'payment_intent.succeeded': {
+      // Never substitute the expected amount for a missing one. The fallback would assert
+      // exactly the thing this call exists to verify, so an event without amount_received
+      // would record a full sale for what might have been a partial capture.
+      if (typeof object.amount_received !== 'number') {
+        await db.scalar('quarantine_reservation', {
+          p_reservation_id: reservationId,
+          p_reason: 'succeeded_event_without_amount_received',
+        })
+        log('ALERT.webhook_missing_amount', { event_id: event.id })
+        return { status: 'quarantined', detail: 'missing_amount_received' }
+      }
+
       const result = await db.scalar<string>('finalize_sale', {
         p_reservation_id: reservationId,
         p_payment_intent_id: object.id,
-        p_amount_captured_minor: object.amount_received ?? resolved.amount_minor,
+        p_amount_captured_minor: object.amount_received,
         p_currency: object.currency ?? resolved.currency,
         p_event_id: event.id,
       })

@@ -638,6 +638,200 @@ reasoning about it.
 
 ---
 
+---
+
+## Phase 6 — independent review
+
+Read as if by someone who did not write it, with claims tested rather than re-read. Six
+findings, all reproduced before being fixed and all with a regression test that was shown
+to fail against the original code. Commit: `fix: address independent review findings`.
+
+### REV-1 · Rate limiting was free to bypass
+
+**Severity: high** · `supabase/functions/_shared/http.ts`
+
+```ts
+const forwarded = req.headers.get('x-forwarded-for')
+return forwarded?.split(',')[0]?.trim() || …
+```
+
+`X-Forwarded-For` is `client, proxy1, proxy2…` and every entry except the last is written
+by the caller. Taking `[0]` means the attacker chooses their own rate-limit bucket.
+
+**Reproduction.** Twelve requests from one machine, each with a different
+`X-Forwarded-For`, produced **twelve buckets of one** — while the real gateway address sat
+in its own bucket counting correctly, visible and unused:
+
+```
+checkout:10.0.0.1      1
+checkout:10.0.0.2      1
+…
+checkout:192.168.32.1  2     ← the real one, appended by Kong
+```
+
+**Why it matters.** This is the only control on a public, unauthenticated endpoint. With it
+bypassed, the purchase and checkout endpoints can be hammered at will — each request
+costing a database round trip and, on `/pay`, potentially a Stripe call.
+
+**Fix.** Read the **last** hop, the one our own gateway appends from the real socket
+address, which a caller cannot forge.
+
+**Verified after.** 140 requests with 140 forged headers → one bucket, 120 × `200`,
+20 × `429`.
+
+---
+
+### REV-2 · Phase 5's own expiry evidence came from a racy script
+
+**Severity: high (as a verification defect)** · `scripts/verify-stripe.mjs`
+
+The real-Stripe reconciliation proved "expired authorisation → cancelled, no money taken".
+It did so by authorising a card, **then** moving the deadline into the past, then running
+the worker.
+
+That ordering is a race the script loses whenever webhooks are actually flowing:
+authorising fires a real `payment_intent.amount_capturable_updated`, and the webhook's
+backup capture path correctly captures it immediately — before the script expires anything.
+
+**Reproduction.** Re-running it after the review fixes produced:
+
+```
+worker              : {"claimed":0,"expired":0}  reallocated = 0
+after cancellation  : stripe status = succeeded | amount_received = 18900
+supabase            : reservation = SOLD
+NO MONEY TAKEN      : NO ***
+```
+
+The application behaved correctly throughout — it captured a valid authorisation on a
+valid reservation, which is exactly what it should do. The *test* was wrong.
+
+**Why it matters.** This is the finding I most want on the record. The original run passed,
+and was reported as verified. It passed partly because webhooks were not being delivered at
+the time (AI-13), and afterwards it passed or failed depending on timing. A green result
+from a non-deterministic test is not evidence, and it had already been written into
+`docs/TEST-RESULTS.md` as though it were.
+
+**Fix.** Expire **first**, then authorise. That is deterministic, and it is the case
+actually worth proving: a real £/$189 hold placed on a card after the deadline, which must
+never become a charge.
+
+**Verified after.** Three consecutive runs, all `YES`:
+
+```
+deadline            : moved into the past before any authorisation
+authorised anyway   : stripe requires_capture | real hold on the card = 18900
+after the webhook   : reservation = HELD   (capture refused)
+worker              : {"claimed":1,"expired":1}  reallocated = 1
+after cancellation  : stripe canceled | amount_received = 0 | captured = false
+```
+
+---
+
+### REV-3 · A live payment credential copied into an audit table
+
+**Severity: medium** · `claim_stripe_event`
+
+Stripe's `payment_intent` event payloads include the intent's `client_secret`. The whole
+payload was stored verbatim in `stripe_events.payload`, so every webhook wrote a bearer
+credential for that PaymentIntent into a table that nothing reads it from, and that every
+administrator can select.
+
+**Reproduction.**
+```sql
+select payload::text ~ 'pi_[A-Za-z0-9]+_secret_' from public.stripe_events;
+-- true
+```
+
+**Fix.** Strip it at the storage boundary — `p_payload #- '{data,object,client_secret}'`
+inside the function — so every caller is covered rather than only the one we remembered to
+change. Existing rows were scrubbed by the same migration.
+
+**Test.** *"strips the PaymentIntent client secret before storing an event"*, which also
+asserts the rest of the payload survives. Confirmed to fail against the previous function.
+
+---
+
+### REV-4 · A fallback that asserted the thing it was meant to verify
+
+**Severity: medium** · `supabase/functions/_shared/webhook.ts`
+
+```ts
+p_amount_captured_minor: object.amount_received ?? resolved.amount_minor,
+```
+
+On `payment_intent.succeeded`, if the event did not state `amount_received`, the code
+substituted **our expected price**. `finalize_sale` then compared that value against the
+reservation, found it equal, and recorded a full sale — for a capture whose amount was
+never actually confirmed.
+
+**Why it matters.** Low probability, high consequence: the entire purpose of passing the
+amount is so the database can refuse a mismatch. A default that fills in the expected
+answer turns a verification into a formality.
+
+**Fix.** A `succeeded` event without a numeric `amount_received` quarantines the
+reservation and raises `ALERT.webhook_missing_amount`.
+
+**Test.** Confirmed to fail against the old code —
+`expected { status: 'processed' } to deeply equal { status: 'quarantined' }`.
+
+---
+
+### REV-5 · Privilege tests that could pass while checking nothing
+
+**Severity: medium (test quality)** · `tests/db/invariants.test.ts`
+
+The access-control tests asserted only an **absence**: `expect(leaks).toEqual([])`. A typo
+in the query returns no rows and passes just as happily as a correctly locked-down
+database. T-2 earlier in this project was exactly that failure, caught by luck.
+
+Worse, there was no test at all for the case that matters most: **an authenticated user who
+is not an administrator**. Anonymous access was proven denied; a signed-in non-admin was
+never checked, and RLS being *enabled* says nothing about the policies being *right*.
+
+**Fix.** Every absence assertion now has a positive control proving the query can see
+something, and a new test impersonates a non-admin via `request.jwt.claims` and asserts
+every table reads empty — with the administrator as the positive control, so the test
+cannot pass by the impersonation silently failing.
+
+---
+
+### REV-6 · The private link disclosed more than the page uses
+
+**Severity: low** · `get_reservation_by_token`
+
+The token-addressed endpoint returned `customer_email`. The purchase page never reads it.
+
+**Reproduction.** `GET /functions/v1/checkout?token=…` →
+`"customer_email": "dmitri.adeyemi@queuehold.test"`.
+
+**Why it matters.** A private link is a bearer credential. If one is forwarded, pasted into
+a support ticket or logged by a proxy, everything it discloses goes with it. There is no
+reason for that set to be larger than what the page renders.
+
+**Fix.** Removed from the composite type and the function. The response now carries exactly
+the twelve fields the page uses.
+
+---
+
+### Examined and found sound — recorded so the absence is deliberate
+
+- **Lock ordering.** Every state transition takes `reservations` first; allocation alone
+  starts at `products` and then descends product → unit → waitlist. No cycle exists between
+  them. No deadlock was constructible.
+- **Privilege escalation.** A signed-in non-administrator reads empty from every table
+  (now a test). `anon` holds no table grants and no executable function.
+- **Double capture via the webhook backup path.** `amount_capturable_updated` arriving
+  after `/pay` has captured results in `already_sold`; verified against real Stripe with the
+  ledger unchanged.
+- **Misdirected PaymentIntents.** A webhook cannot be pointed at the wrong reservation:
+  resolution goes through `payments.stripe_payment_intent_id`, never event metadata.
+- **Overselling.** Three units, partial unique indexes for one live and one sold
+  reservation each. No path was found that writes a fourth.
+
+No finding was manufactured to lengthen this list.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than
