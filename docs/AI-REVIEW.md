@@ -191,6 +191,142 @@ sale and one capture.
 
 ---
 
+---
+
+## Phase 3 — expiration and recovery worker
+
+### AI-6 · Three-valued logic silently disabled the "this payment event was dropped" alert
+
+**Severity:** medium · **Found by:** AI-assisted testing (`tests/stripe/worker.test.ts`) · **Commit:** `feat: implement expiration and payment reconciliation`
+
+**What was generated.** `flag_abandoned_events` raises an operational alert for webhook
+events that have exhausted their retries, and guards against re-flagging the same event:
+
+```sql
+where status in ('received', 'failed')
+  and attempts >= p_max_attempts
+  and last_error not like '%[abandoned after max attempts]%'
+```
+
+**Why it was wrong.** `last_error` is nullable, and `NULL NOT LIKE '…'` evaluates to NULL,
+not TRUE. So any event that exhausted its retries **without ever recording an error
+message** was excluded from the alert by the very clause meant to prevent duplicates. The
+logic reads as "has not already been flagged" but actually means "has an error message and
+has not already been flagged".
+
+**How it was discovered.** The test *"flags an event that has exhausted its retries for
+human attention"* inserted an event with `attempts = 12` and no `last_error`, and got zero
+flagged.
+
+**What could have happened with real payments.** `ALERT.event_abandoned` is the single
+signal that a Stripe event has been given up on. A dropped `payment_intent.succeeded` means
+a customer has been charged and the application does not know — the jacket is not marked
+sold, the queue may reassign it, and nobody is told. The alert exists precisely for that,
+and it would have fired for some events and not others depending on whether an error string
+happened to have been written.
+
+**The correction.** `coalesce(last_error, '') not like '%[abandoned after max attempts]%'`.
+
+**The test proving the correction.** As above, plus the same test asserting the event is
+**not** flagged a second time on the next pass — so the deduplication still works.
+
+---
+
+### AI-7 · The same mistake, a third time — and a permanent guard
+
+**Severity:** none individually (caught before running) · **Found by:** AI-assisted testing (migration refused to apply)
+
+`coalesce` was schema-qualified as `pg_catalog.coalesce(...)` in the fix for AI-6. That is
+the third instance of the same class: **AI-2** (`extract`), **AI-4** (`least`), and now
+`coalesce`. All three come from applying CLAUDE.md rule 21 — *"schema-qualify all names"* —
+to constructs that are SQL *grammar* rather than callable functions.
+
+Three occurrences is a pattern, not bad luck, so the fix is not another one-line correction.
+`tests/db/invariants.test.ts` now contains a *migration hygiene* test that reads every
+committed migration and fails on `pg_catalog.<keyword>(` for `least`, `greatest`, `coalesce`,
+`nullif`, `extract`, `overlay`, `position`, `substring`, `trim` and `cast`.
+
+This matters more than it looks: PL/pgSQL does not validate function bodies at creation, so
+these mistakes compile and only fail when the code path actually runs. For AI-4 that path
+was the recovery handler — the code that runs when something has *already* gone wrong.
+
+**What this says about AI-generated code,** since that is what the assessment is about: the
+model applied a correct security rule uniformly and without understanding its mechanism.
+Rules get followed; the reason behind them does not survive. Every instance looked plausible
+in review. Only execution, or a test that encodes the distinction, catches them.
+
+---
+
+---
+
+### AI-8 · A cron job that ran every minute and failed every minute
+
+**Severity:** high · **Found by:** AI-assisted testing (live cron run) · **Commit:** `feat: implement expiration and payment reconciliation`
+
+**What was generated.** The migration installed pg_net with
+`create extension if not exists pg_net with schema extensions;` and the scheduled job
+called `extensions.http_post(...)`.
+
+**Why it was wrong.** pg_net always creates its functions in its own `net` schema; the
+`with schema` clause does not move them. So `extensions.http_post` does not exist.
+
+**How it was discovered.** Only by letting the schedule actually fire. `cron.schedule`
+returned a job id, `cron.job` showed the job `active = true`, and the Supabase dashboard
+would have shown a healthy, scheduled worker. The failure was visible **only** in
+`cron.job_run_details`:
+
+```
+jobid 1  failed  15:51:00  ERROR: function extensions.http_post(url => text, ...) does not exist
+```
+
+**What could have happened with real payments.** Nothing would ever expire automatically.
+Lapsed reservations would sit in `HELD` forever, their jackets attached to customers who
+never paid, and the queue behind them would never advance. The product's headline promise —
+*"if one doesn't pay, it goes to the next person"* — would simply not happen, silently, with
+every surface reporting that the scheduler was running fine. A unit test of the worker
+function passes regardless; only invoking the real schedule catches it.
+
+**The correction.** `create extension if not exists pg_net;` and `net.http_post(...)`, with
+a comment recording why the `with schema` clause is misleading here.
+
+**The evidence proving the correction.** `cron.job_run_details` shows the next run
+`succeeded` at 15:52:00, the edge runtime log shows the worker served that request, and
+`net._http_response` records `status_code 200`. All three are quoted in
+`docs/TEST-RESULTS.md`.
+
+---
+
+### AI-9 · Two worker stages fighting over the same operation (found via a flaky test)
+
+**Severity:** low · **Found by:** AI-assisted testing (intermittent failure) · **Commit:** `feat: implement expiration and payment reconciliation`
+
+**What was generated.** `payment_operations.next_attempt_at` defaulted to `now()` when an
+operation was created, which made a brand-new operation immediately eligible for the
+worker's *recovery* stage.
+
+**Why it was wrong.** With several workers running, worker A's **expiry** stage would claim
+a reservation and create its `cancel` operation, while worker B's **recovery** stage picked
+that same operation up in the same instant and called Stripe for it too. Not a correctness
+bug — the shared idempotency key makes the second call a no-op — but a duplicated external
+call on every single expiry under concurrency.
+
+**How it was discovered.** The four-concurrent-worker test asserted exactly three
+`cancelIntent` calls and intermittently saw more. The honest failure here was nearly mine:
+the test passed on the following run, and it would have been easy to accept that and move
+on. The assertion was correct and the system was wrong.
+
+**The correction.** `next_attempt_at` now means *"when a recovery worker may take this
+over"*, and is set 60 seconds ahead at creation, so the caller that created an operation
+owns it first. `defer_payment_operation` still shortens it on failure, which is exactly
+when a different worker should be allowed in. The column carries a `comment on column`
+stating that contract.
+
+**The test proving the correction.** *"expires three lapsed reservations exactly once
+between them"* and *"cannot oversell when workers and a buyer run simultaneously"*, run
+**8 consecutive times with 8 clean results**.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than

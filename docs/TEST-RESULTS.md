@@ -213,6 +213,86 @@ POST /pay             bad token   → 400 {"error":"invalid_token"}
 
 ---
 
+## Phase 3 — expiration and recovery worker
+
+```
+$ npx tsc --noEmit
+(no output, exit 0)
+
+$ npm test
+
+ Test Files  8 passed (8)
+      Tests  129 passed (129)
+   Duration  7.29s
+```
+
+**129 passed · 0 failed · 0 skipped.** (16 new in `tests/stripe/worker.test.ts`, plus the
+migration-hygiene test in `invariants.test.ts`.)
+
+### Worker tests — `tests/stripe/worker.test.ts` (16)
+
+| scenario | assertion |
+|---|---|
+| Nothing due | no claims, no reallocation, no errors |
+| A lapsed reservation | authorisation **voided not captured**, jacket released, position 4 offered and armed — 4 intents exist |
+| Notifications | delivered and marked `simulated`, never conflated with `live` |
+| **PAYS IN TIME** | confirmed 1 ms before the deadline → `SOLD`, 18900 captured; the worker then claims nothing |
+| **PAYS TOO LATE** | confirmed 1 ms after → refused, hold **canceled**, 0 captured, jacket to position 4 |
+| Lost PaymentIntent-creation response | worker arms it on the next pass, **3 intents not 4**, 3 payment rows |
+| Lost capture response | worker records the sale, `captureIntent` called **once** |
+| Lost cancel response | stays `CLOSING` with the jacket held; next pass completes and reallocates |
+| Capture outcome unknown + deadline passed | `CAPTURING` is not expirable; jacket **not** reallocated |
+| Stale operation | closed by `close_settled_operations` |
+| Webhook event whose handler died | replayed → sale recorded, event marked `processed` |
+| Already-processed event | not replayed, capture count unchanged |
+| Event out of retries | `ALERT.event_abandoned` raised once, **not** re-raised next pass |
+| **4 concurrent workers, 3 lapsed reservations** | exactly 3 cancellations, 3 reallocations, 0 duplicates, queue reads `MISSED MISSED MISSED OFFERED OFFERED OFFERED` |
+| **4 workers sweeping while a buyer captures** | exactly 1 sale, 18900 captured once, 3 jackets accounted for (1 SOLD, 2 HELD), none lost |
+| Stage isolation | a broken notification stage still releases inventory and reallocates |
+
+**Stability.** The concurrency suite was run **8 consecutive times: 8 clean, 0 failures.**
+It was flaky before the operation lead-time fix, and that flakiness was investigated rather
+than retried away — see the Phase 3 notes in `docs/AI-REVIEW.md`.
+
+### Scheduling verified end to end
+
+Not a test file — a live run on 2026-12-25 proving the whole chain, because a cron job that
+silently fails every minute looks identical to one that works.
+
+```
+$ psql -c "select vault.create_secret('http://kong:8000/functions/v1/worker', 'queuehold_worker_url')"
+$ psql -c "select vault.create_secret('<secret>', 'queuehold_worker_secret')"
+
+cron.job_run_details:
+  jobid 1  failed     15:51:00   ERROR: function extensions.http_post(...) does not exist
+  jobid 2  succeeded  15:52:00                                   ← after the schema fix
+
+edge runtime log:
+  15:52:00.025  serving the request with supabase/functions/worker
+  15:52:02.825  {"fn":"worker","event":"worker.pass_complete","expired":0,"reallocated":0,"errors":0}
+
+net._http_response:
+  id 1   status_code 200
+```
+
+Endpoint authentication, verified by request:
+
+```
+POST /worker  no secret      → 401 {"error":"unauthorized"}
+POST /worker  wrong secret   → 401 {"error":"unauthorized"}
+POST /worker  correct secret → 200 {"expirations":{...},"recovery":{...},"errors":[]}
+```
+
+### Environment note
+
+`supabase db reset` intermittently prints `Error status 502` during its container-restart
+step on this machine. All five migrations apply (confirmed in
+`supabase_migrations.schema_migrations`), every container reports healthy, and the suite
+runs green. It is a local CLI artifact, not a project failure, and is recorded here so it
+is not mistaken for one.
+
+---
+
 ## Not yet run
 
 **Not claimed to pass anywhere:**
@@ -222,7 +302,9 @@ POST /pay             bad token   → 400 {"error":"invalid_token"}
   captured or cancelled. The Stripe CLI is not installed on this machine. Phase 5.
 - **Stripe-forwarded webhooks** (`stripe listen`). The signature path is verified with real
   HMAC and the endpoint is verified under Deno, but no event has arrived from Stripe itself.
-- Scheduled expiry worker execution — Phase 3, not written.
+- **A real 30-minute reservation actually elapsing.** Every expiry test moves `expires_at`
+  directly rather than waiting. The deadline arithmetic is asserted (`expires_at −
+  activated_at = 1800s`), but no reservation has been left to lapse in real time.
 - Playwright browser tests — Phase 4, not written.
 - Lint and GitHub Actions CI — Phase 5, not written.
 - Real email delivery via Resend — the adapter exists; only the simulated branch has run.

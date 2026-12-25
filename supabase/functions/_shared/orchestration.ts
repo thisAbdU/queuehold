@@ -9,6 +9,7 @@ import {
   noopLogger,
   type ActivationResult,
   type Allocation,
+  type ArmSpec,
   type CaptureClaim,
   type Db,
   type ExpiryClaim,
@@ -43,7 +44,7 @@ export interface ArmOutcome {
 export async function armAllocations(
   db: Db,
   provider: PaymentProvider,
-  allocations: Allocation[],
+  allocations: ArmSpec[],
   log: Logger = noopLogger,
 ): Promise<ArmOutcome[]> {
   const outcomes: ArmOutcome[] = []
@@ -105,7 +106,7 @@ export async function armAllocations(
 /** tx 2 of allocation: persist the intent and start the countdown. */
 async function adoptIntent(
   db: Db,
-  allocation: Allocation,
+  allocation: ArmSpec,
   intent: PaymentIntentView,
   log: Logger,
 ): Promise<ArmOutcome> {

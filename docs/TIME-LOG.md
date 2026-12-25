@@ -30,7 +30,15 @@ Date: 2026-12-25.
 | 2 | Documentation | ~0h 07m | |
 | 2 | **Human review checkpoint — financial state machine** | *pending* | |
 
-**Phase 0–2 assistant time so far: ~2h 17m.**
+| 3 | Worker migration — leases, recovery claims, stuck events, cron schedule | ~0h 09m | |
+| 3 | Worker orchestration and protected endpoint | ~0h 10m | |
+| 3 | 16 worker tests incl. four-way concurrency | ~0h 12m | |
+| 3 | Debugging | ~0h 09m | 1 alert-suppression bug, 1 wrong pg_net schema, 1 flaky concurrency test traced to a real cause |
+| 3 | Live cron → pg_net → worker verification | ~0h 05m | Recorded in TEST-RESULTS |
+| 3 | Documentation | ~0h 06m | |
+| 3 | **Human review checkpoint — both outcomes of the race** | *pending* | |
 
-Remaining phases (3 expiry worker, 4 frontend, 5 verification, 6 independent review) are not
-yet started and have no recorded time.
+**Phase 0–3 assistant time so far: ~3h 08m.**
+
+Remaining phases (4 frontend, 5 verification, 6 independent review) are not yet started and
+have no recorded time.

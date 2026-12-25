@@ -362,3 +362,6 @@ verify_jwt = false
 
 [functions.admin-restock]
 verify_jwt = false
+
+[functions.worker]
+verify_jwt = false

@@ -1,8 +1,8 @@
 # QueueHold architecture
 
-> Status: Phases 1 and 2 (database, allocation, Stripe integration, webhooks) complete and
-> executed. The expiry worker and the frontend are documented as designed and marked **not
-> yet implemented**. Nothing here describes behaviour that has not been run.
+> Status: Phases 1–3 (database, allocation, Stripe integration, webhooks, expiration and
+> recovery worker) complete and executed. The frontend is not written. Real Stripe test-mode
+> verification has not been run. Nothing here describes behaviour that has not been executed.
 
 ## The problem
 
@@ -262,7 +262,76 @@ This was built against Stripe SDK v23 / API `v2608`. `payment_method_types` has 
 from `PaymentIntent.create` and replaced by **`allowed_payment_method_types`**. See AI-5 in
 `docs/AI-REVIEW.md`.
 
+## The expiration and recovery worker
+
+One Edge Function, `worker`, invoked every minute by `pg_cron` through `pg_net`, and
+manually during demonstrations. Six stages, each isolated so a failure in one does not
+abandon the rest of the pass — the stage that releases inventory still runs even if
+notification delivery is broken.
+
+| stage | what it does |
+|---|---|
+| expirations | `claim_due_expirations` (FOR UPDATE SKIP LOCKED) → cancel each authorisation → release only on confirmation |
+| recovery | `claim_recovery_tasks` → replay interrupted creations, captures and cancellations using their stable idempotency keys |
+| events | `claim_stuck_events` → re-handle webhook events whose handler died mid-flight |
+| reallocation | offer confirmed-released jackets to the next people in line and arm their links |
+| housekeeping | `close_settled_operations` closes operations their reservation has outgrown |
+| notifications | deliver pending records, simulated or live |
+
+### Safe under concurrent workers
+
+Two mechanisms, deliberately layered:
+
+1. **Leases.** `claim_recovery_tasks` and `claim_stuck_events` select
+   `FOR UPDATE SKIP LOCKED` inside an `UPDATE` that pushes `next_attempt_at` 60 seconds
+   out. A second worker running in the same instant sees a different set, and a worker that
+   dies does not block its work forever.
+2. **Atomic claims.** Every transition still goes through `claim_payment_capture` /
+   `claim_reservation_expiry`, which take the reservation row lock. Two workers racing is
+   wasteful, never wrong.
+
+Verified with four concurrent workers over three lapsed reservations: three cancellations,
+three reallocations, zero duplicates — and again with four workers sweeping while a buyer
+captures, which ends at exactly one sale and three accounted-for jackets.
+
+### Scheduling
+
+The schedule lives in a committed migration; its URL and secret do not. Both are read from
+Supabase Vault by name, so nothing secret is in git:
+
+```sql
+select cron.schedule('queuehold-worker', '* * * * *', $$
+  select extensions.http_post(
+    url := (select decrypted_secret from vault.decrypted_secrets where name = 'queuehold_worker_url'),
+    headers := jsonb_build_object('Content-Type','application/json',
+      'x-worker-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'queuehold_worker_secret')),
+    body := '{}'::jsonb, timeout_milliseconds := 20000);
+$$);
+```
+
+Populate once per environment:
+
+```sql
+select vault.create_secret('https://<project>.supabase.co/functions/v1/worker', 'queuehold_worker_url');
+select vault.create_secret('<openssl rand -hex 32>',                             'queuehold_worker_secret');
+```
+
+The endpoint authenticates on `x-worker-secret` with a length-checked, non-short-circuiting
+comparison. There is no user in a cron invocation, and the anon key is not an authorisation
+control.
+
+### The scheduler is not load-bearing for safety
+
+A stalled or disabled worker cannot cause an expired reservation to take money. The capture
+gate is `now() < expires_at` evaluated in the database under a row lock, independent of any
+scheduler. The worker's job is to *release* inventory and reconcile, not to enforce the
+deadline.
+
+Enforcement additionally happens on the request path: `get_reservation_by_token` reports
+`effective_state = 'EXPIRED'` on read when the deadline has passed regardless of stored
+state, and `pay` closes a lapsed reservation inline when it finds one.
+
 ## Not yet implemented
 
-The scheduled expiry worker (Phase 3) and the frontend (Phase 4). Real Stripe test-mode
-verification is Phase 5 and has not been run.
+The frontend (Phase 4). Real Stripe test-mode verification (Phase 5) has not been run — no
+call has been made to `api.stripe.com` by anything in this repository.

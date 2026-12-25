@@ -142,8 +142,8 @@ begin
 
     -- Durable record of the external call we are about to make, written BEFORE it happens.
     v_idem := 'pi_create:' || v_res_id::text;
-    insert into public.payment_operations (reservation_id, kind, idempotency_key)
-    values (v_res_id, 'create_payment_intent', v_idem);
+    insert into public.payment_operations (reservation_id, kind, idempotency_key, next_attempt_at)
+    values (v_res_id, 'create_payment_intent', v_idem, now() + pg_catalog.make_interval(secs => 60));
 
     -- The plaintext token lives here and nowhere else. Admin-only by RLS.
     insert into public.notifications (
@@ -368,10 +368,12 @@ begin
   update public.reservations set state = 'CAPTURING' where id = p_reservation_id;
 
   v_idem := 'capture:' || p_reservation_id::text;
-  insert into public.payment_operations as po (reservation_id, kind, idempotency_key)
-  values (p_reservation_id, 'capture', v_idem)
+  insert into public.payment_operations as po (reservation_id, kind, idempotency_key, next_attempt_at)
+  values (p_reservation_id, 'capture', v_idem, now() + pg_catalog.make_interval(secs => 60))
   on conflict (reservation_id, kind) do update
-    set status = 'pending', next_attempt_at = now(), attempts = po.attempts + 1;
+    set status = 'pending',
+        next_attempt_at = now() + pg_catalog.make_interval(secs => 60),
+        attempts = po.attempts + 1;
 
   insert into public.audit_logs (actor, action, product_id, inventory_unit_id, reservation_id, customer_id, detail)
   values ('system:payments', 'capture.claimed', v_res.product_id, v_res.inventory_unit_id,
@@ -415,10 +417,13 @@ begin
 
   -- Out of time while we were capturing. The PaymentIntent still needs cancelling.
   update public.reservations set state = 'CLOSING', failure_code = p_reason where id = p_reservation_id;
-  insert into public.payment_operations as po (reservation_id, kind, idempotency_key)
-  values (p_reservation_id, 'cancel', 'cancel:' || p_reservation_id::text)
+  insert into public.payment_operations as po (reservation_id, kind, idempotency_key, next_attempt_at)
+  values (p_reservation_id, 'cancel', 'cancel:' || p_reservation_id::text,
+          now() + pg_catalog.make_interval(secs => 60))
   on conflict (reservation_id, kind) do update
-    set status = 'pending', next_attempt_at = now(), attempts = po.attempts + 1;
+    set status = 'pending',
+        next_attempt_at = now() + pg_catalog.make_interval(secs => 60),
+        attempts = po.attempts + 1;
   insert into public.audit_logs (actor, action, reservation_id, customer_id, detail)
   values ('system:payments', 'capture.released_to_closing', p_reservation_id, v_res.customer_id,
           pg_catalog.jsonb_build_object('reason', p_reason));
@@ -473,10 +478,12 @@ begin
 
   update public.reservations set state = 'CLOSING' where id = p_reservation_id;
 
-  insert into public.payment_operations as po (reservation_id, kind, idempotency_key)
-  values (p_reservation_id, 'cancel', v_idem)
+  insert into public.payment_operations as po (reservation_id, kind, idempotency_key, next_attempt_at)
+  values (p_reservation_id, 'cancel', v_idem, now() + pg_catalog.make_interval(secs => 60))
   on conflict (reservation_id, kind) do update
-    set status = 'pending', next_attempt_at = now(), attempts = po.attempts + 1;
+    set status = 'pending',
+        next_attempt_at = now() + pg_catalog.make_interval(secs => 60),
+        attempts = po.attempts + 1;
 
   select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
 

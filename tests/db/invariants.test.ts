@@ -308,3 +308,42 @@ describe('database-enforced invariants', () => {
     expect(unsafe).toEqual([])
   })
 })
+
+/**
+ * A guard against a mistake made three times during this build (AI-2, AI-4, and once more
+ * in the worker migration): schema-qualifying a construct that is SQL *grammar*, not a
+ * function. PL/pgSQL does not validate function bodies at creation, so these only fail
+ * when the code path finally runs -- which, for recovery paths, is the worst possible time.
+ */
+describe('migration hygiene', () => {
+  const SQL_GRAMMAR_NOT_FUNCTIONS = [
+    'least',
+    'greatest',
+    'coalesce',
+    'nullif',
+    'extract',
+    'overlay',
+    'position',
+    'substring',
+    'trim',
+    'cast',
+  ]
+
+  it('never schema-qualifies a SQL grammar construct as if it were a function', async () => {
+    const { readdirSync, readFileSync } = await import('node:fs')
+    const offenders: string[] = []
+
+    for (const file of readdirSync('supabase/migrations')) {
+      const sql = readFileSync(`supabase/migrations/${file}`, 'utf8')
+      for (const [index, line] of sql.split('\n').entries()) {
+        for (const keyword of SQL_GRAMMAR_NOT_FUNCTIONS) {
+          if (new RegExp(`pg_catalog\\.${keyword}\\s*\\(`, 'i').test(line)) {
+            offenders.push(`${file}:${index + 1} pg_catalog.${keyword}(`)
+          }
+        }
+      }
+    }
+
+    expect(offenders).toEqual([])
+  })
+})

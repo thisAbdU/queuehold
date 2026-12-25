@@ -23,16 +23,37 @@ export type PaymentStatus =
   | 'failed'
   | 'canceled'
 
-export interface Allocation {
+/** The minimum needed to create and adopt a PaymentIntent for a reservation. */
+export interface ArmSpec {
   reservation_id: string
-  purchase_token: string
   customer_id: string
-  customer_email: string
-  customer_name: string
-  inventory_unit_id: string
   amount_minor: number
   currency: string
   idempotency_key: string
+}
+
+export interface Allocation extends ArmSpec {
+  purchase_token: string
+  customer_email: string
+  customer_name: string
+  inventory_unit_id: string
+}
+
+/** A unit of interrupted work handed out by claim_recovery_tasks. */
+export interface RecoveryTask extends ArmSpec {
+  kind: 'create_payment_intent' | 'capture' | 'cancel'
+  reservation_state: ReservationState
+  payment_intent_id: string | null
+  attempts: number
+}
+
+export interface StoredStripeEvent {
+  id: string
+  type: string
+  payment_intent_id: string | null
+  status: 'received' | 'processed' | 'ignored' | 'failed'
+  attempts: number
+  payload: unknown
 }
 
 export interface CaptureClaim {
