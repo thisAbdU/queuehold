@@ -293,6 +293,86 @@ is not mistaken for one.
 
 ---
 
+## Phase 4 — frontend
+
+```
+$ npx tsc --noEmit          # now actually covering src/ -- see AI-10
+(no output, exit 0)
+
+$ npm test
+ Test Files  8 passed (8)
+      Tests  129 passed (129)
+
+$ npx playwright test
+  17 passed
+   3 skipped    ([real-stripe], gated on E2E_REAL_STRIPE)
+```
+
+### Browser tests — `tests/e2e/` (17 run, 3 gated)
+
+Run against the real stack: Vite, the Supabase Edge Functions, and real PostgreSQL.
+
+**`admin.spec.ts` (8)**
+
+| scenario | assertion |
+|---|---|
+| Sign in | wrong password rejected with no dashboard access; right password admitted |
+| Opening state | 0 jackets, 50 waiting, empty-state copy shown |
+| Restock allocation | exactly 3 reservation rows, to queue positions 1–3; position 4 absent; waiting drops to 47 |
+| Countdown | live reservation shows a ~30 minute window |
+| Demonstration inbox | token **masked by default**, absent from the DOM until revealed; reveal, copy and open all work |
+| Activity log | 1 `inventory.restocked`, 3 `reservation.allocated`, 3 `reservation.activated` |
+| **Realtime** | a sale finalised server-side appears on an already-open dashboard **without a reload** |
+| **Reassignment** | an expired-and-released jacket shows position 4 holding it, still 3 reserved |
+
+**`checkout.spec.ts` (9)**
+
+| scenario | assertion |
+|---|---|
+| Malformed link | rejected without a database lookup |
+| Unknown 64-hex link | "This link is not valid" |
+| Live reservation | product, server-side price, countdown — and the countdown **changes** between reads |
+| **Lapsed, worker not running** | stored state is still `HELD`, page reports *ended*, **no payment form rendered** |
+| Completed purchase | confirmation, amount, no payment form |
+| Quarantined | plain-language explanation, "nothing further will be charged" |
+| Still preparing | waits, offers no payment form |
+| **No secrets in the browser** | no `sk_*`/`sb_secret_*`/`whsec_*`-shaped value and no `service_role` claim in any script served |
+| Referrer | `no-referrer` policy present so a private link cannot leak |
+
+**`payment.spec.ts` (3) — `[real-stripe]`, SKIPPED**
+
+Restock → pay `4242…` → confirm exactly one capture; a declined `4000…0002` leaving the
+reservation payable with no second intent; an expired link that cannot take money with a
+valid card. These are **gated behind `E2E_REAL_STRIPE=1`** so they cannot pass by
+accident. **They have not been run.**
+
+### Production bundle inspection
+
+```
+$ npm run build
+dist/assets/index-*.js   479.13 kB │ gzip: 137.54 kB
+
+$ grep -oE "sk_test_[A-Za-z0-9_]+|sb_secret_[...]|service_role|whsec_[...]" dist/assets/*.js
+(no matches)
+
+$ grep -oE "sb_publishable_[A-Za-z0-9_-]+|pk_test_[A-Za-z0-9_]+" dist/assets/*.js
+pk_test_…            ← publishable, expected
+sb_publishable_…     ← publishable, expected
+```
+
+### RLS boundary, over real HTTP
+
+```
+admin JWT  GET /rest/v1/reservations        → 200 []
+admin JWT  POST /rest/v1/rpc/server_now     → 200 "2026-12-25T16:06:41Z"
+anon key   GET /rest/v1/reservations        → 42501 permission denied for table reservations
+anon key   GET /rest/v1/notifications       → 42501 permission denied for table notifications
+```
+
+Anonymous callers are refused at the **grant** level, before RLS is even consulted.
+
+---
+
 ## Not yet run
 
 **Not claimed to pass anywhere:**
@@ -305,6 +385,6 @@ is not mistaken for one.
 - **A real 30-minute reservation actually elapsing.** Every expiry test moves `expires_at`
   directly rather than waiting. The deadline arithmetic is asserted (`expires_at −
   activated_at = 1800s`), but no reservation has been left to lapse in real time.
-- Playwright browser tests — Phase 4, not written.
+- The `[real-stripe]` browser journey (3 specs) — written and gated, **never executed**.
 - Lint and GitHub Actions CI — Phase 5, not written.
 - Real email delivery via Resend — the adapter exists; only the simulated branch has run.

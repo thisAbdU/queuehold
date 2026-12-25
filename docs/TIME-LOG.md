@@ -38,7 +38,17 @@ Date: 2026-12-25.
 | 3 | Documentation | ~0h 06m | |
 | 3 | **Human review checkpoint — both outcomes of the race** | *pending* | |
 
-**Phase 0–3 assistant time so far: ~3h 08m.**
+| 4 | Toolchain — Vite, Tailwind 4, React 19, dependency resolution | ~0h 07m | |
+| 4 | Design system, formatting, server-anchored clock | ~0h 08m | |
+| 4 | Admin dashboard, panels, Realtime | ~0h 16m | |
+| 4 | Customer purchase page and Payment Element | ~0h 11m | |
+| 4 | Auth seeding and `server_now` migration | ~0h 06m | |
+| 4 | 20 Playwright specs (17 runnable, 3 gated) | ~0h 15m | |
+| 4 | Debugging | ~0h 10m | typecheck covering nothing, frozen countdown, GoTrue NULL tokens, selector/a11y fixes |
+| 4 | README, screenshots, documentation | ~0h 10m | |
+| 4 | **Human review checkpoint — inspect the interface** | *pending* | |
 
-Remaining phases (4 frontend, 5 verification, 6 independent review) are not yet started and
-have no recorded time.
+**Phase 0–4 assistant time so far: ~4h 31m.**
+
+Remaining phases (5 verification incl. real Stripe, 6 independent review) are not yet
+started and have no recorded time.

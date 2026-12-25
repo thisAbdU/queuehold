@@ -1,0 +1,127 @@
+import { useState } from 'react'
+import type { Session } from '@supabase/supabase-js'
+import { Alert, Button, Spinner } from '../components/ui'
+import { ApiError, restock } from '../lib/api'
+import { money } from '../lib/format'
+import { supabase } from '../lib/supabase'
+import { ActivityPanel, InboxPanel, InventoryPanel, QueuePanel, ReservationsPanel } from './panels'
+import { metricsOf, useDashboard } from './useDashboard'
+
+function Metric({ label, value, hint }: { label: string; value: number; hint?: string }) {
+  return (
+    <div data-metric={label} className="border border-ink-200 bg-white px-4 py-3">
+      <dt className="label">{label}</dt>
+      <dd className="tabular mt-1 text-2xl font-semibold text-ink-900">{value}</dd>
+      {hint && <dd className="mt-0.5 text-[11px] text-ink-400">{hint}</dd>}
+    </div>
+  )
+}
+
+export function Dashboard({ session }: { session: Session }) {
+  const { data, loading, error, refresh } = useDashboard()
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+
+  const metrics = metricsOf(data)
+
+  async function handleRestock() {
+    if (!data.product) return
+    setBusy(true)
+    setNotice(null)
+    setFailure(null)
+    try {
+      const result = await restock(session.access_token, data.product.id, 3)
+      setNotice(
+        `Restocked ${result.restocked}. ${result.allocated} offered to the queue, ` +
+          `${result.armed.filter((a) => a.status === 'armed').length} links armed.`,
+      )
+      await refresh()
+    } catch (e) {
+      setFailure(
+        e instanceof ApiError
+          ? `Restock failed: ${e.code} (HTTP ${e.status})`
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="min-h-screen">
+      <header className="border-b border-ink-200 bg-white">
+        <div className="mx-auto flex max-w-[1180px] flex-wrap items-center justify-between gap-3 px-5 py-3">
+          <div className="flex items-baseline gap-3">
+            <h1 className="text-sm font-semibold tracking-tight text-ink-900">QueueHold</h1>
+            {data.product && (
+              <span className="text-[13px] text-ink-500">
+                {data.product.name} · {money(data.product.price_minor, data.product.currency)} ·{' '}
+                {data.product.reservation_ttl_seconds / 60} minute hold
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="hidden text-[12px] text-ink-400 sm:inline">{session.user.email}</span>
+            <Button variant="secondary" onClick={() => void refresh()} disabled={loading}>
+              Refresh
+            </Button>
+            <Button variant="ghost" onClick={() => void supabase.auth.signOut()}>
+              Sign out
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[1180px] space-y-4 px-5 py-5">
+        {error && <Alert tone="bad">Could not load dashboard: {error}</Alert>}
+        {notice && <Alert tone="good">{notice}</Alert>}
+        {failure && <Alert tone="bad">{failure}</Alert>}
+
+        <dl aria-label="Inventory summary" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <Metric label="Total jackets" value={metrics.total} />
+          <Metric label="Available" value={metrics.available} />
+          <Metric label="Reserved" value={metrics.reserved} hint="awaiting payment" />
+          <Metric label="Sold" value={metrics.sold} />
+          <Metric label="Reconciling" value={metrics.reconciling} hint="outcome unresolved" />
+          <Metric label="Waiting" value={metrics.waiting} hint="customers in queue" />
+        </dl>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border border-ink-200 bg-white px-4 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-ink-800">Restock</h2>
+            <p className="mt-0.5 text-[12px] text-ink-500">
+              Adds three jackets and offers them to the first three eligible customers in FIFO
+              order, creating one PaymentIntent per reservation.
+            </p>
+          </div>
+          <Button onClick={() => void handleRestock()} disabled={busy || !data.product}>
+            {busy ? <Spinner label="Restocking" /> : 'Restock 3 jackets'}
+          </Button>
+        </div>
+
+        {loading ? (
+          <div className="border border-ink-200 bg-white px-4 py-12 text-center">
+            <Spinner label="Loading" />
+          </div>
+        ) : (
+          <>
+            <ReservationsPanel data={data} />
+            <div className="grid gap-4 lg:grid-cols-3">
+              <InventoryPanel data={data} />
+              <div className="lg:col-span-2">
+                <QueuePanel data={data} />
+              </div>
+            </div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <InboxPanel data={data} />
+              <ActivityPanel data={data} />
+            </div>
+          </>
+        )}
+      </main>
+    </div>
+  )
+}

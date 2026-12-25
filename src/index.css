@@ -1,0 +1,50 @@
+@import 'tailwindcss';
+
+/*
+ * One accent, a single neutral ramp, and nothing else. Status colour is reserved for
+ * actual status -- it is never decoration.
+ */
+@theme {
+  --color-ink-50: #f6f7f9;
+  --color-ink-100: #eceef2;
+  --color-ink-200: #dcdfe6;
+  --color-ink-300: #b9bfcb;
+  --color-ink-400: #8b94a5;
+  --color-ink-500: #666f80;
+  --color-ink-600: #4c5464;
+  --color-ink-700: #3a404d;
+  --color-ink-800: #252a34;
+  --color-ink-900: #15181e;
+
+  --color-accent-50: #eef3f9;
+  --color-accent-100: #d8e4f1;
+  --color-accent-500: #2f5888;
+  --color-accent-600: #24456b;
+  --color-accent-700: #1b3450;
+
+  --font-sans: ui-sans-serif, -apple-system, 'Segoe UI', Inter, Roboto, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  @apply bg-ink-50 text-ink-900 font-sans antialiased;
+}
+
+/* Numbers that change -- countdowns, money, counts -- must not reflow as they tick. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.label {
+  @apply text-[11px] font-medium uppercase tracking-[0.08em] text-ink-400;
+}
+
+/* A single visible focus treatment, everywhere, for keyboard users. */
+:where(a, button, input, select, [tabindex]):focus-visible {
+  @apply outline-2 outline-offset-2 outline-accent-500;
+}

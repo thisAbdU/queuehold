@@ -327,6 +327,108 @@ between them"* and *"cannot oversell when workers and a buyer run simultaneously
 
 ---
 
+---
+
+## Phase 4 — frontend
+
+### AI-10 · `npm run typecheck` was green because it was checking nothing
+
+**Severity:** high (a verification defect) · **Found by:** AI self-review · **Commit:** `feat: build reservation dashboard and checkout`
+
+**What was generated.** `tsconfig.json` was written in Phase 1, when the project had no
+frontend, with:
+
+```json
+"include": ["tests", "supabase/functions/_shared", "*.config.ts"]
+```
+
+The entire `src/` tree was then added in Phase 4 and **never added to `include`**.
+
+**Why it was wrong.** `npx tsc --noEmit` exited 0 and reported no errors — while not
+reading a single line of the application. Three phases of test-results documentation cite
+"typecheck clean" as evidence. For Phases 1–3 that claim was true; the moment `src/`
+existed it silently became a claim about nothing.
+
+**How it was discovered.** Noticing that `tsc` returned instantly and clean immediately
+after writing several hundred lines of new React, which was implausible. Checking `include`
+confirmed it.
+
+**What could have happened.** No money bug — but this is the "misleading test coverage"
+failure the brief asks to hunt for, and it is the kind that makes every *other* claim
+suspect. A green check that inspects nothing is worse than no check, because it stops you
+looking.
+
+**The correction.** `include` now covers `src`, and `lib`/`jsx`/`types` were added so the
+frontend is genuinely type-checked. `npm run build` runs `tsc --noEmit` before `vite build`,
+so the bundle cannot be produced from code that does not type-check.
+
+**The test proving the correction.** Re-running `tsc` after the fix surfaced real errors in
+`src/` (later fixed), which is itself the proof it is now reading those files. CI runs
+`npm run typecheck`.
+
+---
+
+### AI-11 · A countdown that would have been frozen at its starting value
+
+**Severity:** medium · **Found by:** AI self-review (before it ran) · **Commit:** `feat: build reservation dashboard and checkout`
+
+**What was generated.** The hook anchoring the countdown to database time:
+
+```ts
+const skew = new Date(serverNow).getTime() - Date.now()
+return new Date(expiresAt).getTime() - (Date.now() + skew)
+```
+
+**Why it was wrong.** `skew` was recomputed on every render. Expanding it,
+`Date.now() + (serverNow - Date.now())` is just `serverNow` — a constant. The countdown
+would have re-rendered four times a second and displayed `30:00` forever, right up until
+the reservation silently expired.
+
+**How it was discovered.** Re-reading the file immediately after writing it. No test
+existed; the rendered output would have looked perfectly plausible in a screenshot.
+
+**What could have happened with real payments.** A customer watching a frozen `30:00` while
+their reservation lapsed, then being told the jacket was gone. No money lost, but precisely
+the kind of thing that generates "your site stole my jacket" support tickets.
+
+**The correction.** The offset is captured **once**, in a ref, when `serverNow` arrives;
+elapsed time is then measured locally from that anchor.
+
+**The test proving the correction.** `tests/e2e/checkout.spec.ts` →
+*"shows the jacket, the server-side price and a thirty minute countdown"* reads the
+countdown, waits, reads it again, and asserts the value **changed**. Asserting only that
+`29:xx` is displayed would have passed against the broken version.
+
+---
+
+### AI-12 · Seeded auth user that GoTrue could not read
+
+**Severity:** low (local only) · **Found by:** AI-assisted testing (live login attempt)
+
+The demo administrator was seeded into `auth.users` leaving the token columns NULL. GoTrue
+scans those into Go strings, so every sign-in failed with
+`Scan error on column index 3, name "confirmation_token": converting NULL to string is
+unsupported` — surfaced to the browser as an opaque `500: Database error querying schema`.
+Fixed by seeding `''` for `confirmation_token`, `recovery_token`, `email_change_token_new`,
+`email_change`, `email_change_token_current`, `phone_change`, `phone_change_token` and
+`reauthentication_token`.
+
+Recorded because the symptom pointed nowhere near the cause: nothing in the error mentions
+NULL handling, and the row looked correct in `psql`.
+
+---
+
+### A design fix that came out of writing tests
+
+Panels were `<section>` elements with a visible heading but no accessible name, so they had
+no `region` role and were invisible to `getByRole`. Rather than reach for brittle
+CSS-path selectors, the components were fixed: `Panel` now sets `aria-label`, and the
+metric tiles render as a `<dl>` with `data-metric` hooks. The tests got stable selectors
+and screen-reader users got named landmarks — the test difficulty was pointing at a real
+accessibility gap.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than

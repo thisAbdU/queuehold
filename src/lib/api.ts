@@ -1,0 +1,56 @@
+import { functionsUrl } from './supabase'
+import { SUPABASE_ANON_KEY } from './env'
+import type { PublicReservation } from './types'
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    readonly status: number,
+  ) {
+    super(code)
+  }
+}
+
+async function call<T>(path: string, init: RequestInit): Promise<T> {
+  const response = await fetch(`${functionsUrl}/${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      // The gateway wants a key present; it is not what authorises the request.
+      apikey: SUPABASE_ANON_KEY,
+      ...init.headers,
+    },
+    referrerPolicy: 'no-referrer',
+  })
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  if (!response.ok) {
+    throw new ApiError(String(body.error ?? 'request_failed'), response.status)
+  }
+  return body as T
+}
+
+export function fetchReservation(token: string): Promise<{ reservation: PublicReservation }> {
+  return call(`checkout?token=${encodeURIComponent(token)}`, { method: 'GET' })
+}
+
+/**
+ * Asks the server to re-evaluate the reservation now that Stripe reports an
+ * authorisation. It cannot mark anything paid: the database decides, under lock.
+ */
+export function requestCapture(
+  token: string,
+): Promise<{ outcome: string; detail: string | null; reservation: PublicReservation | null }> {
+  return call('pay', { method: 'POST', body: JSON.stringify({ token }) })
+}
+
+export function restock(
+  accessToken: string,
+  productId: string,
+  quantity: number,
+): Promise<{ restocked: number; allocated: number; armed: { reservation_id: string; status: string }[] }> {
+  return call('admin-restock', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({ product_id: productId, quantity }),
+  })
+}

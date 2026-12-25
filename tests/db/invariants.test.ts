@@ -291,7 +291,10 @@ describe('database-enforced invariants', () => {
         where routine_schema = 'public' and grantee = 'authenticated' and privilege_type = 'EXECUTE'
         order by routine_name`,
     )
-    expect(executable.map((r) => r.routine_name)).toEqual(['is_admin'])
+    // is_admin backs the RLS policies; server_now returns now() and nothing else, and
+    // exists so dashboard countdowns are anchored to the database rather than the browser.
+    // Any OTHER function appearing here is a privilege-surface change and must be reviewed.
+    expect(executable.map((r) => r.routine_name)).toEqual(['is_admin', 'server_now'])
   })
 
   it('pins every SECURITY DEFINER function to an empty search_path', async () => {

@@ -4,19 +4,36 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 5173 --strictPort",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:db": "vitest run tests/db",
     "test:stripe": "vitest run tests/stripe",
-    "db:reset": "supabase db reset"
+    "db:reset": "supabase db reset",
+    "functions": "supabase functions serve --env-file supabase/functions/.env"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@supabase/supabase-js": "^2.121.0",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^22.10.2",
     "@types/pg": "^8.11.10",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "pg": "^8.13.1",
     "stripe": "^23.4.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@stripe/react-stripe-js": "^8.0.1",
+    "@stripe/stripe-js": "^10.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }
