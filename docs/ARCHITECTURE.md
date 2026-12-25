@@ -1,8 +1,8 @@
 # QueueHold architecture
 
-> Status: Phase 1 (database and allocation) complete. Stripe, the expiry worker and the
-> frontend are documented here as designed, and marked **not yet implemented** where that
-> is the case. Nothing in this file describes behaviour that has not been executed.
+> Status: Phases 1 and 2 (database, allocation, Stripe integration, webhooks) complete and
+> executed. The expiry worker and the frontend are documented as designed and marked **not
+> yet implemented**. Nothing here describes behaviour that has not been run.
 
 ## The problem
 
@@ -198,7 +198,71 @@ Ambiguity never releases inventory:
 - `livemode = false` is a CHECK constraint on both `payments` and `stripe_events`: this
   application physically cannot record live money.
 
+## Edge Functions
+
+| function | auth | role |
+|---|---|---|
+| `checkout` | none (token in query) | resolve a private link into reservation state, rate limited |
+| `pay` | none (token in body) | the browser's post-authorisation call; asks the database whether capture may proceed |
+| `stripe-webhook` | Stripe signature | verified event intake |
+| `admin-restock` | Supabase Auth + `admin_users` | add jackets and offer them down the queue |
+
+`verify_jwt` is **off** for all four. The platform's JWT check only proves that *a* key was
+presented, and the publishable anon key is one — it is not an authorisation control.
+Authorisation is done inside each function: the purchase token for `checkout` and `pay`, the
+Stripe signature for the webhook, and an explicit `admin_users` lookup for `admin-restock`.
+Verified locally: an anon-key bearer token is rejected by `admin-restock` with 401.
+
+## One source of truth for two runtimes
+
+`supabase/functions/_shared/` contains no Deno or Node globals. The same modules are imported
+by the Edge Functions (Deno, via `deno.json`'s import map) and by the Vitest suite (Node, via
+`package.json`). The only thing that differs is the `Db` implementation:
+
+- production — `supabase-js` `.rpc(fn, {p_foo: ...})` under the service role
+- tests — `pg` with PostgreSQL named-argument notation, `public.fn(p_foo => $1)`
+
+The call sites are byte-identical, so the orchestration under test is the orchestration that
+ships. The `PaymentProvider` interface is swapped the same way: Stripe in production, a
+fault-injecting fake in the `[simulated]` suites.
+
+## Webhook idempotency, and the limit of it
+
+Five levels, in order of authority:
+
+1. `stripe_events.id` primary key — a redelivered event id does no work.
+2. `payments.stripe_payment_intent_id` unique — one PaymentIntent exists once.
+3. `payments.reservation_id` unique — a reservation can never acquire a second intent.
+4. Atomic reservation transitions — `claim_payment_capture` succeeds for exactly one caller.
+5. Stripe idempotency keys — a replayed capture is a no-op at Stripe too.
+
+**The honest limit:** level 1 prevents repeated *work*, not repeated *effects*. The event
+claim commits before the Stripe call, so twenty simultaneous deliveries can all claim. What
+actually guarantees one financial effect is levels 2–5. This is tested directly: twenty
+concurrent deliveries of one event across twenty connections produce exactly one sale and
+one capture.
+
+An event claimed but never finished (a crashed handler) is deliberately left claimable
+rather than marked done, so it is picked up again rather than silently swallowed.
+
+## Stripe retry windows
+
+- **Idempotency keys are retained for 24 hours** (API v1). A 30-minute reservation sits well
+  inside that, so replaying `pi_create:<id>`, `capture:<id>` or `cancel:<id>` is safe for the
+  whole life of a reservation. An operation older than the window is quarantined for human
+  review rather than retried, because a replay outside retention is a *new* request.
+- **`paymentIntents.search` lags writes by up to a minute.** A null result does not prove no
+  intent exists, so recovery treats it as "unknown" and replays the idempotency key instead.
+- Ambiguous outcomes retry with exponential backoff (5s, 10s, 20s, 40s, 80s, capped at 5
+  minutes, 6 attempts) and then quarantine. Inventory is never released along that path.
+
+## API version note
+
+This was built against Stripe SDK v23 / API `v2608`. `payment_method_types` has been removed
+from `PaymentIntent.create` and replaced by **`allowed_payment_method_types`**. See AI-5 in
+`docs/AI-REVIEW.md`.
+
 ## Not yet implemented
 
-Stripe Edge Functions, the webhook handler, the scheduled expiry worker, and the frontend.
-Phases 2 to 4.
+The scheduled expiry worker (Phase 3) and the frontend (Phase 4). Real Stripe test-mode
+verification is Phase 5 and has not been run.

@@ -72,14 +72,157 @@ $ npm run test:db
 
 ---
 
+## Phase 2 — Stripe integration
+
+### Full suite
+
+```
+$ npx tsc --noEmit
+(no output, exit 0)
+
+$ npm test
+
+ RUN  v2.1.9 /home/abdu/Documents/queuehold
+
+ ✓ tests/db/lifecycle.test.ts     (21 tests)  936ms
+ ✓ tests/stripe/recovery.test.ts  (13 tests)  691ms
+ ✓ tests/stripe/webhook.test.ts   (19 tests) 1019ms
+ ✓ tests/db/invariants.test.ts    (19 tests)  765ms
+ ✓ tests/stripe/payments.test.ts  (14 tests)  815ms
+ ✓ tests/db/deadline.test.ts      (15 tests)  983ms
+ ✓ tests/db/allocation.test.ts    (11 tests)  836ms
+
+ Test Files  7 passed (7)
+      Tests  112 passed (112)
+   Duration  7.17s
+```
+
+**112 passed · 0 failed · 0 skipped.** (65 from Phase 1, 46 new, +1 Phase 1 test split.)
+
+### Classification of the new tests
+
+| label | meaning |
+|---|---|
+| **[real-stripe]** | executed against Stripe's test-mode API. **None yet — Phase 5.** |
+| **[simulated]** | executed against a fault-injecting provider that mimics Stripe, including idempotency-key replay. `payments.test.ts`, `recovery.test.ts`. |
+| **[real-crypto]** | signature tests using Stripe's own `generateTestHeaderString` / `constructEventAsync`. Not mocked — real HMAC over real bodies. `webhook.test.ts`. |
+
+Every one runs the **shipped** orchestration code against **real local PostgreSQL**. Only
+the HTTP transport to Stripe is substituted.
+
+### Payment tests — `tests/stripe/payments.test.ts` (14)
+
+| scenario | assertion |
+|---|---|
+| One PaymentIntent per reservation, manual capture | 3 intents for 3 reservations, metadata links back, price is the server's |
+| The 30-minute clock | `expires_at − activated_at` is exactly 1800s |
+| Replayed allocation | `createIntent` called 6 times, **3 intents exist** — the idempotency key holds |
+| Successful authorise + capture | 1 sold, 18900 captured |
+| Repeated confirmations (×5) | 5 × `sold`, captured total still 18900 |
+| **Two checkout tabs confirming simultaneously** | both report `sold`, exactly one capture, one payment row |
+| Failed card, then retry | reservation stays `HELD`, retry uses the **same** intent, 1 payment row, 18900 captured once |
+| Provider reports a different captured amount | quarantined, **0 sold, 0 captured** |
+| Provider reports a different currency | quarantined, 0 sold |
+| PaymentIntent belonging to another reservation | `payment_intent_mismatch`, nothing moves |
+| Capture after the deadline | refused, then the hold is **voided** — captured total 0, jacket returned to the pool |
+| Expiry arriving after a sale | `not_expirable`, `cancelIntent` never called |
+| Capture completing during `CLOSING` | sale honoured, `ALERT.sale_after_expiry_claim` |
+| Whole scenario | 3 sold, 3 × 18900 captured, nothing left to allocate |
+
+### Webhook tests — `tests/stripe/webhook.test.ts` (19)
+
+Signature handling, with real HMAC:
+
+- correctly signed payload accepted
+- forged signature rejected
+- signature made with a **different secret** rejected
+- body **modified after signing** rejected
+- signature **outside the tolerance window** rejected
+- missing header rejected
+
+Event handling:
+
+- live-mode event refused, and **nothing is stored**
+- unknown PaymentIntent ignored, not trusted
+- `amount_capturable_updated` captures (the backup path) → 1 sold
+- `payment_failed` leaves the reservation `HELD` and the jacket held
+- `canceled` while `CLOSING` releases the jacket
+- unhandled event types recorded as `ignored`
+
+Financial authority:
+
+- event claiming a different **amount** → quarantined, 0 sold, 0 captured
+- event claiming a different **currency** → quarantined, 0 sold
+
+Idempotency:
+
+- redelivered event id → `duplicate`, capture count unchanged
+- **20 simultaneous deliveries across 20 connections** → exactly 1 sale, 18900 captured once
+- `amount_capturable_updated` then `succeeded` → one sale
+- the same two events **out of order** → one sale
+- a failed event leaves a fresh event for the same intent able to succeed
+
+### Failure recovery tests — `tests/stripe/recovery.test.ts` (13)
+
+The fake provider's `lost` fault is the important one: the call **takes effect** and the
+response is then thrown away. Each test asserts money moved and inventory position, not
+return codes.
+
+| injected failure | asserted outcome |
+|---|---|
+| PaymentIntent created, response lost | existing intent adopted — **3 intents, not 4** |
+| ...and the lookup fails too | reservation stays `CREATING`, operation `pending`, jacket **not** released |
+| Recovery replays the idempotency key | same intent returned, still 3, 1 payment row |
+| A rogue second intent offered for a reservation | `payment_intent_mismatch`, not adopted |
+| **Capture succeeds, response lost** | money moved but 0 sold; reconciliation records the sale with **1 capture total** |
+| **Capture succeeds, finalising transaction fails** | same: recovered, `captureIntent` called once |
+| Capture outcome unknown + deadline passes | expiry returns `not_expirable`; jacket **not** reallocated |
+| Capture ambiguity exhausts its retries | `QUARANTINED`, jacket withheld, `ALERT.operation_exhausted` |
+| Cancel succeeds, response lost | stays `CLOSING` (jacket held), retry completes, jacket released |
+| Cancel never resolves | quarantined, jacket **not** reallocated |
+| Cancel refused because the capture already won | sale honoured, 1 sold, 18900 captured |
+| Temporary provider outage | retry succeeds, 1 capture, 1 sale |
+| **Mixed failures across all three jackets** | 3 sold, exactly 3 × 18900 captured, 3 intents, 3 payment rows |
+
+### Edge Functions executed under the real Deno runtime
+
+Not a test file — a manual probe, run on 2026-12-25 against
+`supabase functions serve` (supabase-edge-runtime 1.69.15, Deno 2.1.4). Recorded because it
+is the only evidence so far that the functions *load and run* under Deno, that the
+`deno.json` import map resolves `npm:stripe` and `npm:@supabase/supabase-js`, and that
+signature verification works on Deno's async WebCrypto.
+
+```
+GET  /checkout?token=<valid>      → 200, reservation JSON, no client_secret while CREATING
+GET  /checkout?token=nope         → 400 {"error":"invalid_token"}
+GET  /checkout?token=aaaa…(64)    → 404 {"error":"not_found"}
+     response headers             → referrer-policy: no-referrer
+                                    cache-control: no-store, private
+
+POST /stripe-webhook  forged sig  → 400 {"error":"invalid_signature"}
+POST /stripe-webhook  no sig      → 400 {"error":"invalid_signature"}
+POST /stripe-webhook  valid sig   → 200 {"received":true,"status":"ignored",
+                                         "detail":"unknown_payment_intent"}
+POST /stripe-webhook  redelivered → 200 {"received":true,"status":"duplicate"}
+     stripe_events row            → status=ignored, attempts=1  (not re-processed)
+
+POST /admin-restock   no auth     → 401 {"error":"unauthorized"}
+POST /admin-restock   anon key    → 401 {"error":"unauthorized"}   ← a valid JWT is not authorisation
+POST /pay             bad token   → 400 {"error":"invalid_token"}
+```
+
+---
+
 ## Not yet run
 
-These are not implemented yet, and are therefore **not** claimed to pass anywhere:
+**Not claimed to pass anywhere:**
 
-- Real Stripe test-mode verification (PaymentIntent creation, authorisation, manual capture,
-  cancellation of an expired authorisation, final charge amounts) — Phase 2 / Phase 5.
-- Signed webhook delivery, duplicate and out-of-order event handling — Phase 2.
-- Scheduled expiry worker execution — Phase 3.
-- Simulated-provider failure injection (lost response, crash mid-capture, Stripe timeout) — Phase 2.
-- Playwright browser tests — Phase 4.
-- Lint and CI — Phase 5.
+- **Real Stripe test-mode verification.** No call has been made to `api.stripe.com`. Nothing
+  in this repository has yet proven that a real PaymentIntent is created, authorised,
+  captured or cancelled. The Stripe CLI is not installed on this machine. Phase 5.
+- **Stripe-forwarded webhooks** (`stripe listen`). The signature path is verified with real
+  HMAC and the endpoint is verified under Deno, but no event has arrived from Stripe itself.
+- Scheduled expiry worker execution — Phase 3, not written.
+- Playwright browser tests — Phase 4, not written.
+- Lint and GitHub Actions CI — Phase 5, not written.
+- Real email delivery via Resend — the adapter exists; only the simulated branch has run.

@@ -274,14 +274,24 @@ describe('database-enforced invariants', () => {
     expect(unprotected).toEqual([])
   })
 
-  it('exposes exactly one privileged function to anonymous callers', async () => {
+  it('leaves anonymous callers with no executable function at all', async () => {
     const executable = await rows<{ routine_name: string }>(
       db,
       `select routine_name from information_schema.role_routine_grants
         where routine_schema = 'public' and grantee = 'anon' and privilege_type = 'EXECUTE'
         order by routine_name`,
     )
-    expect(executable.map((r) => r.routine_name).sort()).toEqual(['get_reservation_by_token', 'is_admin'])
+    expect(executable).toEqual([])
+  })
+
+  it('exposes only the RLS predicate to authenticated callers', async () => {
+    const executable = await rows<{ routine_name: string }>(
+      db,
+      `select routine_name from information_schema.role_routine_grants
+        where routine_schema = 'public' and grantee = 'authenticated' and privilege_type = 'EXECUTE'
+        order by routine_name`,
+    )
+    expect(executable.map((r) => r.routine_name)).toEqual(['is_admin'])
   })
 
   it('pins every SECURITY DEFINER function to an empty search_path', async () => {

@@ -423,12 +423,8 @@ describe('reservation lifecycle', () => {
 
     it('returns nothing for an unknown or malformed token', async () => {
       for (const bad of ['a'.repeat(64), 'not-a-token', '', 'ZZ' + 'a'.repeat(62)]) {
-        const view = await one<Record<string, unknown>>(
-          db,
-          'select * from public.get_reservation_by_token($1)',
-          [bad],
-        )
-        expect(view.reservation_id).toBeNull()
+        const view = await rows(db, 'select * from public.get_reservation_by_token($1)', [bad])
+        expect(view).toEqual([])
       }
     })
   })

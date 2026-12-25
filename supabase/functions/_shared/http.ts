@@ -1,0 +1,60 @@
+import type { Db, Logger } from './types.ts'
+
+export const corsHeaders: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+}
+
+/**
+ * Private purchase links must not leak through the Referer header to any third party,
+ * and must never be cached by an intermediary.
+ */
+export const privacyHeaders: Record<string, string> = {
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store, private',
+}
+
+export function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...corsHeaders, ...privacyHeaders, ...extra },
+  })
+}
+
+export function preflight(req: Request): Response | null {
+  return req.method === 'OPTIONS' ? new Response('ok', { headers: corsHeaders }) : null
+}
+
+/** Best-effort caller identity for rate limiting. Never used for authorisation. */
+export function callerKey(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for')
+  return forwarded?.split(',')[0]?.trim() || req.headers.get('cf-connecting-ip') || 'unknown'
+}
+
+export async function withinRateLimit(
+  db: Db,
+  bucket: string,
+  limit: number,
+  windowSeconds: number,
+): Promise<boolean> {
+  return db.scalar<boolean>('consume_rate_limit', {
+    p_bucket: bucket,
+    p_limit: limit,
+    p_window_seconds: windowSeconds,
+  })
+}
+
+const TOKEN_PATTERN = /^[0-9a-f]{64}$/
+
+/** Input validation at the trust boundary: a token is 32 bytes of hex or it is nothing. */
+export function validToken(value: unknown): string | null {
+  return typeof value === 'string' && TOKEN_PATTERN.test(value) ? value : null
+}
+
+/** Structured log that never carries tokens, secrets, card data or customer addresses. */
+export function makeLogger(fn: string): Logger {
+  return (event, detail = {}) => {
+    console.log(JSON.stringify({ fn, event, ...detail }))
+  }
+}

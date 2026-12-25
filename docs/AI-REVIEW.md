@@ -94,6 +94,103 @@ Same root cause as AI-2: over-applying the qualification rule.
 
 ---
 
+---
+
+## Phase 2 — Stripe integration
+
+### AI-4 · `LEAST` schema-qualified, breaking every ambiguous-outcome retry
+
+**Severity:** high · **Found by:** AI-assisted testing (`tests/stripe/recovery.test.ts`) · **Commit:** `feat: integrate Stripe manual capture payments`
+
+**What was generated.** `defer_payment_operation` — the function that backs off and retries
+after an ambiguous Stripe result — computed its delay with:
+
+```sql
+next_attempt_at = now() + pg_catalog.make_interval(
+  secs => pg_catalog.least(300, (2 ^ v_op.attempts)::integer * 5))
+```
+
+**Why it was wrong.** `LEAST` is SQL grammar, not a callable function, so
+`pg_catalog.least` does not resolve. The function compiled (PL/pgSQL bodies are not
+validated at creation) and failed only when executed. Exactly the same root cause as AI-2,
+but this one reached a shipped function because no Phase 1 test exercised the retry path.
+
+**How it was discovered.** The failure-recovery suite. Nine tests went red at once with
+`function pg_catalog.least(integer, integer) does not exist`.
+
+**What could have happened with real payments.** This is the handler for *every* ambiguous
+Stripe outcome — a capture whose response was lost, a cancel that timed out. Hitting it
+would raise inside the error path, so the webhook would return 500 forever, the reservation
+would be stuck in `CAPTURING` or `CLOSING`, and the jacket would be neither sold nor
+released. The failure mode is worst precisely when Stripe is already having a bad day:
+the recovery mechanism would be broken by the same event it exists to recover from.
+
+**The correction.** `least(300, ...)`, unqualified. The same audit was run across all
+migrations for `greatest`, `coalesce`, `nullif`, `extract`, `substring`, `position`,
+`overlay`, `trim` and `cast` — no other instances.
+
+**The tests proving the correction.** The whole of `tests/stripe/recovery.test.ts`, in
+particular *"quarantines once the bounded retries are exhausted"* and *"keeps the jacket
+quarantined when the cancel never resolves"*, both of which drive the backoff to exhaustion.
+
+---
+
+### AI-5 · A Stripe parameter that was correct for years and no longer exists
+
+**Severity:** high (caught before it ran) · **Found by:** AI-assisted testing (`tsc`) · **Commit:** `feat: integrate Stripe manual capture payments`
+
+**What was generated.** The canonical card-only PaymentIntent:
+
+```ts
+await stripe.paymentIntents.create({
+  amount, currency,
+  capture_method: 'manual',
+  payment_method_types: ['card'],
+})
+```
+
+**Why it was wrong.** On Stripe API `v2608` (SDK v23), `payment_method_types` has been
+**removed** from `PaymentIntentCreateParams` and replaced by
+`allowed_payment_method_types`. This is a pure training-data artifact: the old name was
+correct in essentially every Stripe example written before 2026, which is exactly what
+makes it dangerous — it looks right to a reviewer too.
+
+**How it was discovered.** `npm run typecheck`:
+`TS2561: 'payment_method_types' does not exist in type 'PaymentIntentCreateParams'`.
+Confirmed against the installed SDK's own type definitions and against the current
+"Place a hold on a payment method" documentation, which uses
+`allowed_payment_method_types` throughout.
+
+**What could have happened with real payments.** Stripe rejects unknown parameters, so
+*every* PaymentIntent creation would have failed with an invalid-request error. No private
+link would ever arm. Not a money-loss bug, but a total outage of the product's only
+function — and one that no amount of mocking would have revealed, because a mock accepts
+whatever you hand it. The real SDK's types caught it.
+
+**The correction.** `allowed_payment_method_types: ['card']`, with a comment recording the
+rename so a future reader does not "fix" it back.
+
+**The test proving the correction.** `npm run typecheck` is clean and runs in CI. The
+parameter itself is only exercised against real Stripe in Phase 5; this is noted as
+**not yet verified against the live test-mode API**.
+
+---
+
+### A design limitation found by self-review, not a defect
+
+While writing `claim_stripe_event` it became clear that claiming an event and performing its
+work cannot be one transaction, because the Stripe call sits between them. So the event-id
+primary key prevents repeated *work*, not repeated *effects*, and twenty simultaneous
+deliveries can all claim.
+
+That is not a bug — the reservation state machine and the Stripe idempotency keys are what
+actually guarantee one financial effect — but it would have been dishonest to present the
+event table as the guarantee. It is documented as a limitation in `docs/ARCHITECTURE.md` and
+tested directly: twenty concurrent deliveries across twenty connections produce exactly one
+sale and one capture.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than

@@ -347,3 +347,18 @@ s3_region = "env(S3_REGION)"
 s3_access_key = "env(S3_ACCESS_KEY)"
 # Configures AWS_SECRET_ACCESS_KEY for S3 bucket
 s3_secret_key = "env(S3_SECRET_KEY)"
+
+# Public endpoints: the platform's verify_jwt only proves *a* key was presented, and the
+# anon key is one. Authorisation is done inside each function instead -- the token for
+# checkout/pay, and an explicit admin_users check for admin-restock.
+[functions.checkout]
+verify_jwt = false
+
+[functions.pay]
+verify_jwt = false
+
+[functions.stripe-webhook]
+verify_jwt = false
+
+[functions.admin-restock]
+verify_jwt = false

@@ -20,7 +20,17 @@ Date: 2026-12-25.
 | 1 | Documentation — architecture, AI review, test results | ~0h 08m | |
 | 1 | **Human review checkpoint — concurrent allocation** | *pending* | |
 
-**Phase 0–1 assistant time so far: ~1h 06m.**
+| 2 | Payment/webhook migration, bounded retry | ~0h 06m | |
+| 2 | Shared library — provider interface, Stripe adapter, orchestration, webhook handler | ~0h 18m | Runtime-agnostic so tests exercise shipped code |
+| 2 | Four Edge Functions | ~0h 08m | |
+| 2 | Fault-injecting fake provider and pg adapter | ~0h 07m | |
+| 2 | 46 payment, webhook and recovery tests | ~0h 16m | |
+| 2 | Debugging | ~0h 05m | 1 shipped SQL defect, 1 outdated Stripe parameter (see AI-REVIEW) |
+| 2 | Deno runtime verification of all four endpoints | ~0h 04m | Manual probes, recorded in TEST-RESULTS |
+| 2 | Documentation | ~0h 07m | |
+| 2 | **Human review checkpoint — financial state machine** | *pending* | |
 
-Remaining phases (2 Stripe, 3 expiry worker, 4 frontend, 5 verification, 6 independent
-review) are not yet started and have no recorded time.
+**Phase 0–2 assistant time so far: ~2h 17m.**
+
+Remaining phases (3 expiry worker, 4 frontend, 5 verification, 6 independent review) are not
+yet started and have no recorded time.

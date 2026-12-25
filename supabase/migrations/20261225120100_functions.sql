@@ -221,7 +221,7 @@ create function public.activate_reservation(
   p_client_secret text default null,
   p_status public.payment_status default 'requires_payment_method',
   p_livemode boolean default false
-) returns public.activation_result
+) returns setof public.activation_result
 language plpgsql security definer set search_path = ''
 as $$
 declare
@@ -235,7 +235,8 @@ begin
 
   select * into v_res from public.reservations r where r.id = p_reservation_id for update;
   if not found then
-    return ('not_found', p_reservation_id, null, now())::public.activation_result;
+    return next ('not_found', p_reservation_id, null, now())::public.activation_result;
+  return;
   end if;
 
   select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
@@ -244,15 +245,18 @@ begin
     -- Already activated. Idempotent, but only if it is the SAME PaymentIntent: a different
     -- id here means a duplicate intent was created and must never be silently adopted.
     if found and v_pay.stripe_payment_intent_id is distinct from p_payment_intent_id then
-      return ('payment_intent_mismatch', p_reservation_id, v_res.expires_at, now())::public.activation_result;
+      return next ('payment_intent_mismatch', p_reservation_id, v_res.expires_at, now())::public.activation_result;
+  return;
     end if;
     v_out := (case when v_res.state = 'HELD' then 'already_active' else 'not_activatable' end,
               p_reservation_id, v_res.expires_at, now());
-    return v_out;
+    return next v_out;
+    return;
   end if;
 
   if found and v_pay.stripe_payment_intent_id is distinct from p_payment_intent_id then
-    return ('payment_intent_mismatch', p_reservation_id, null, now())::public.activation_result;
+    return next ('payment_intent_mismatch', p_reservation_id, null, now())::public.activation_result;
+  return;
   end if;
 
   insert into public.payments (
@@ -283,7 +287,8 @@ begin
           pg_catalog.jsonb_build_object('payment_intent_id', p_payment_intent_id,
                                         'expires_at', v_res.expires_at));
 
-  return ('activated', p_reservation_id, v_res.expires_at, now())::public.activation_result;
+  return next ('activated', p_reservation_id, v_res.expires_at, now())::public.activation_result;
+  return;
 end;
 $$;
 
@@ -294,7 +299,7 @@ $$;
 -- THE capture gate. Succeeds only while now() < expires_at, strictly.
 -- At or after expires_at this returns 'expired' and expiration owns the jacket.
 create function public.claim_payment_capture(p_reservation_id uuid)
-returns public.capture_claim
+returns setof public.capture_claim
 language plpgsql security definer set search_path = ''
 as $$
 declare
@@ -308,48 +313,56 @@ begin
   -- predicate can no longer be true. There is no window between the two.
   select * into v_res from public.reservations r where r.id = p_reservation_id for update;
   if not found then
-    return ('not_found', p_reservation_id, null, null, null, null, null, v_now)::public.capture_claim;
+    return next ('not_found', p_reservation_id, null, null, null, null, null, v_now)::public.capture_claim;
+  return;
   end if;
 
   if v_res.state = 'SOLD' then
     select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
-    return ('already_sold', p_reservation_id, v_pay.stripe_payment_intent_id,
+    return next ('already_sold', p_reservation_id, v_pay.stripe_payment_intent_id,
             v_res.amount_minor, v_res.currency, null, v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   if v_res.state = 'CAPTURING' then
     select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
-    return ('already_claimed', p_reservation_id, v_pay.stripe_payment_intent_id,
+    return next ('already_claimed', p_reservation_id, v_pay.stripe_payment_intent_id,
             v_res.amount_minor, v_res.currency, 'capture:' || p_reservation_id::text,
             v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   if v_res.state in ('CLOSING', 'EXPIRED') then
-    return ('expired', p_reservation_id, null, v_res.amount_minor, v_res.currency,
+    return next ('expired', p_reservation_id, null, v_res.amount_minor, v_res.currency,
             null, v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   if v_res.state = 'QUARANTINED' then
-    return ('quarantined', p_reservation_id, null, v_res.amount_minor, v_res.currency,
+    return next ('quarantined', p_reservation_id, null, v_res.amount_minor, v_res.currency,
             null, v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   if v_res.state = 'CREATING' then
-    return ('not_ready', p_reservation_id, null, v_res.amount_minor, v_res.currency,
+    return next ('not_ready', p_reservation_id, null, v_res.amount_minor, v_res.currency,
             null, null, v_now)::public.capture_claim;
+  return;
   end if;
 
   -- state = 'HELD'
   -- Strict less-than. Exactly at expires_at, expiration wins. This is the tie-break.
   if v_now >= v_res.expires_at then
-    return ('expired', p_reservation_id, null, v_res.amount_minor, v_res.currency,
+    return next ('expired', p_reservation_id, null, v_res.amount_minor, v_res.currency,
             null, v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
   if not found then
-    return ('no_payment_intent', p_reservation_id, null, v_res.amount_minor, v_res.currency,
+    return next ('no_payment_intent', p_reservation_id, null, v_res.amount_minor, v_res.currency,
             null, v_res.expires_at, v_now)::public.capture_claim;
+  return;
   end if;
 
   update public.reservations set state = 'CAPTURING' where id = p_reservation_id;
@@ -366,8 +379,9 @@ begin
           pg_catalog.jsonb_build_object('claimed_at', v_now, 'expires_at', v_res.expires_at,
                                         'margin_ms', extract(epoch from (v_res.expires_at - v_now)) * 1000));
 
-  return ('claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_res.amount_minor,
+  return next ('claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_res.amount_minor,
           v_res.currency, v_idem, v_res.expires_at, v_now)::public.capture_claim;
+  return;
 end;
 $$;
 
@@ -414,7 +428,7 @@ $$;
 
 -- THE expiry gate. Succeeds only at or after expires_at.
 create function public.claim_reservation_expiry(p_reservation_id uuid)
-returns public.expiry_claim
+returns setof public.expiry_claim
 language plpgsql security definer set search_path = ''
 as $$
 declare
@@ -424,31 +438,37 @@ declare
 begin
   select * into v_res from public.reservations r where r.id = p_reservation_id for update;
   if not found then
-    return ('not_found', p_reservation_id, null, null)::public.expiry_claim;
+    return next ('not_found', p_reservation_id, null, null)::public.expiry_claim;
+  return;
   end if;
 
   if v_res.state = 'CLOSING' then
     select * into v_pay from public.payments p where p.reservation_id = p_reservation_id;
-    return ('already_claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_idem)::public.expiry_claim;
+    return next ('already_claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_idem)::public.expiry_claim;
+  return;
   end if;
 
   if v_res.state = 'EXPIRED' then
-    return ('already_expired', p_reservation_id, null, null)::public.expiry_claim;
+    return next ('already_expired', p_reservation_id, null, null)::public.expiry_claim;
+  return;
   end if;
 
   -- CAPTURING wins outright: once capture is claimed, expiry may not touch this jacket
   -- until the payment outcome is resolved.
   if v_res.state in ('CAPTURING', 'SOLD', 'QUARANTINED') then
-    return ('not_expirable', p_reservation_id, null, null)::public.expiry_claim;
+    return next ('not_expirable', p_reservation_id, null, null)::public.expiry_claim;
+  return;
   end if;
 
   if v_res.state = 'CREATING' then
-    return ('not_expirable', p_reservation_id, null, null)::public.expiry_claim;
+    return next ('not_expirable', p_reservation_id, null, null)::public.expiry_claim;
+  return;
   end if;
 
   -- state = 'HELD'. Mirror image of the capture predicate: >= here, < there.
   if now() < v_res.expires_at then
-    return ('not_due', p_reservation_id, null, null)::public.expiry_claim;
+    return next ('not_due', p_reservation_id, null, null)::public.expiry_claim;
+  return;
   end if;
 
   update public.reservations set state = 'CLOSING' where id = p_reservation_id;
@@ -465,7 +485,8 @@ begin
           p_reservation_id, v_res.customer_id,
           pg_catalog.jsonb_build_object('expires_at', v_res.expires_at, 'claimed_at', now()));
 
-  return ('claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_idem)::public.expiry_claim;
+  return next ('claimed', p_reservation_id, v_pay.stripe_payment_intent_id, v_idem)::public.expiry_claim;
+  return;
 end;
 $$;
 
@@ -485,7 +506,7 @@ begin
      limit p_limit
      for update skip locked
   loop
-    return next public.claim_reservation_expiry(v_id);
+    return query select * from public.claim_reservation_expiry(v_id);
   end loop;
 end;
 $$;
@@ -696,7 +717,7 @@ $$;
 -- effective_state applies the deadline on read, so a stalled expiry worker can never make
 -- a dead link look alive. It is advisory only: claim_payment_capture re-decides under lock.
 create function public.get_reservation_by_token(p_token text)
-returns public.public_reservation
+returns setof public.public_reservation
 language plpgsql stable security definer set search_path = ''
 as $$
 declare
@@ -709,13 +730,13 @@ declare
 begin
   -- Tokens are 32 bytes hex. Anything else cannot match; do not hash arbitrary input.
   if p_token is null or p_token !~ '^[0-9a-f]{64}$' then
-    return null;
+    return;
   end if;
 
   select * into v_res from public.reservations r
    where r.token_hash = extensions.digest(p_token, 'sha256');
   if not found then
-    return null;
+    return;
   end if;
 
   select * into v_prod from public.products p where p.id = v_res.product_id;
@@ -727,7 +748,7 @@ begin
              else v_res.state
            end;
 
-  return (
+  return next (
     v_res.id,
     v_res.state,
     v_eff,
@@ -742,5 +763,6 @@ begin
     v_cust.full_name,
     v_cust.email
   )::public.public_reservation;
+  return;
 end;
 $$;

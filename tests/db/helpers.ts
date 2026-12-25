@@ -140,3 +140,41 @@ export async function waitlistTop(
 ): Promise<{ id: string; customer_id: string; state: string }[]> {
   return rows(db, 'select id, customer_id, state from public.waitlist_entries order by position limit $1', [n])
 }
+
+/** The PaymentIntent id we persisted for a reservation. */
+export async function paymentIntentFor(db: Client, reservationId: string): Promise<string> {
+  const row = await one<{ stripe_payment_intent_id: string }>(
+    db,
+    'select stripe_payment_intent_id from public.payments where reservation_id = $1',
+    [reservationId],
+  )
+  return row.stripe_payment_intent_id
+}
+
+/** Totals that must always reconcile, whatever happened along the way. */
+export async function ledger(db: Client): Promise<{
+  sold: number
+  captured: number
+  live: number
+  available: number
+  quarantined: number
+  payments: number
+}> {
+  const row = await one<Record<string, string>>(
+    db,
+    `select (select count(*) from public.reservations where state = 'SOLD') as sold,
+            (select coalesce(sum(amount_captured_minor), 0) from public.payments where status = 'succeeded') as captured,
+            (select count(*) from public.reservations where state in ('CREATING','HELD','CAPTURING','CLOSING')) as live,
+            (select count(*) from public.inventory_units where state = 'AVAILABLE') as available,
+            (select count(*) from public.inventory_units where state = 'QUARANTINED') as quarantined,
+            (select count(*) from public.payments) as payments`,
+  )
+  return {
+    sold: Number(row.sold),
+    captured: Number(row.captured),
+    live: Number(row.live),
+    available: Number(row.available),
+    quarantined: Number(row.quarantined),
+    payments: Number(row.payments),
+  }
+}
