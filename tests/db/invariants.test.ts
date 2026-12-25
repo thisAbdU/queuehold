@@ -1,0 +1,300 @@
+import type { Client } from 'pg'
+import {
+  CURRENCY,
+  DEFAULT_TTL_SECONDS,
+  PRICE_MINOR,
+  PRODUCT_ID,
+  connect,
+  one,
+  resetScenario,
+  restock,
+  restockAndActivate,
+  rows,
+} from './helpers'
+
+/**
+ * These tests bypass every RPC and write straight to the tables as a superuser.
+ * If an invariant only holds because some TypeScript asked nicely, it fails here.
+ */
+describe('database-enforced invariants', () => {
+  let db: Client
+
+  beforeAll(async () => {
+    db = await connect()
+  })
+  afterAll(async () => {
+    await db.end()
+  })
+  beforeEach(async () => {
+    await resetScenario(db)
+  })
+
+  it('ships the contractual 30 minute reservation window by default', async () => {
+    const product = await one<{ reservation_ttl_seconds: number; price_minor: number; currency: string }>(
+      db,
+      'select reservation_ttl_seconds, price_minor, currency from public.products where id = $1',
+      [PRODUCT_ID],
+    )
+    expect(product.reservation_ttl_seconds).toBe(DEFAULT_TTL_SECONDS)
+    expect(product.reservation_ttl_seconds).toBe(30 * 60)
+    expect(product.price_minor).toBe(PRICE_MINOR)
+    expect(product.currency).toBe(CURRENCY)
+  })
+
+  it('refuses a second live allocation of the same jacket', async () => {
+    const [held] = await restockAndActivate(db, 1)
+    const other = await one<{ id: string }>(
+      db,
+      `select c.id from public.customers c
+       where c.id <> $1
+       order by c.id limit 1`,
+      [held!.customer_id],
+    )
+    const entry = await one<{ id: string }>(
+      db,
+      'select id from public.waitlist_entries where customer_id = $1',
+      [other.id],
+    )
+
+    await expect(
+      db.query(
+        `insert into public.reservations
+           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
+            state, amount_minor, currency, ttl_seconds, activated_at, expires_at)
+         values ($1, $2, $3, $4, extensions.digest('forged', 'sha256'),
+                 'HELD', $5, $6, $7, now(), now() + interval '30 minutes')`,
+        [PRODUCT_ID, held!.inventory_unit_id, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+      ),
+    ).rejects.toThrow(/reservations_one_active_per_unit/)
+  })
+
+  it('refuses a second sale of the same jacket', async () => {
+    const [sold] = await restockAndActivate(db, 1)
+    await db.query(`update public.reservations set state = 'SOLD', finalized_at = now() where id = $1`, [
+      sold!.reservation_id,
+    ])
+
+    const other = await one<{ id: string }>(
+      db,
+      'select id from public.customers where id <> $1 order by id limit 1',
+      [sold!.customer_id],
+    )
+    const entry = await one<{ id: string }>(
+      db,
+      'select id from public.waitlist_entries where customer_id = $1',
+      [other.id],
+    )
+
+    await expect(
+      db.query(
+        `insert into public.reservations
+           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
+            state, amount_minor, currency, ttl_seconds, activated_at, expires_at, finalized_at)
+         values ($1, $2, $3, $4, extensions.digest('forged2', 'sha256'),
+                 'SOLD', $5, $6, $7, now(), now(), now())`,
+        [PRODUCT_ID, sold!.inventory_unit_id, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+      ),
+    ).rejects.toThrow(/reservations_one_sale_per_unit/)
+  })
+
+  it('refuses a second live reservation for the same customer', async () => {
+    const [first] = await restockAndActivate(db, 1)
+    // A spare jacket exists, but this customer already holds one.
+    const freeUnit = await one<{ id: string }>(
+      db,
+      `insert into public.inventory_units (product_id, serial) values ($1, 'SPARE-1') returning id`,
+      [PRODUCT_ID],
+    )
+
+    await expect(
+      db.query(
+        `insert into public.reservations
+           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
+            state, amount_minor, currency, ttl_seconds, activated_at, expires_at)
+         values ($1, $2, $3, $4, extensions.digest('forged3', 'sha256'),
+                 'HELD', $5, $6, $7, now(), now() + interval '30 minutes')`,
+        [
+          PRODUCT_ID,
+          freeUnit.id,
+          first!.customer_id,
+          (await one<{ id: string }>(db, 'select id from public.waitlist_entries where customer_id = $1', [
+            first!.customer_id,
+          ])).id,
+          PRICE_MINOR,
+          CURRENCY,
+          DEFAULT_TTL_SECONDS,
+        ],
+      ),
+    ).rejects.toThrow(/reservations_one_active_per_customer/)
+  })
+
+  it('refuses a second PaymentIntent for one reservation', async () => {
+    const [res] = await restockAndActivate(db, 1)
+    await expect(
+      db.query(
+        `insert into public.payments (reservation_id, stripe_payment_intent_id, status, amount_minor, currency)
+         values ($1, 'pi_duplicate', 'requires_capture', $2, $3)`,
+        [res!.reservation_id, PRICE_MINOR, CURRENCY],
+      ),
+    ).rejects.toThrow(/payments_reservation_id_key/)
+  })
+
+  it('refuses the same PaymentIntent id on two reservations', async () => {
+    const [a, b] = await restockAndActivate(db, 2)
+    const existing = await one<{ stripe_payment_intent_id: string }>(
+      db,
+      'select stripe_payment_intent_id from public.payments where reservation_id = $1',
+      [a!.reservation_id],
+    )
+    await db.query('delete from public.payments where reservation_id = $1', [b!.reservation_id])
+    await expect(
+      db.query(
+        `insert into public.payments (reservation_id, stripe_payment_intent_id, status, amount_minor, currency)
+         values ($1, $2, 'requires_capture', $3, $4)`,
+        [b!.reservation_id, existing.stripe_payment_intent_id, PRICE_MINOR, CURRENCY],
+      ),
+    ).rejects.toThrow(/payments_stripe_payment_intent_id_key/)
+  })
+
+  it('cannot record a live-mode payment at all', async () => {
+    const [res] = await restockAndActivate(db, 1)
+    await expect(
+      db.query('update public.payments set livemode = true where reservation_id = $1', [res!.reservation_id]),
+    ).rejects.toThrow(/payments_livemode_check/)
+  })
+
+  it('cannot record a live-mode Stripe event at all', async () => {
+    await expect(
+      db.query(
+        `insert into public.stripe_events (id, type, livemode, payload)
+         values ('evt_live', 'payment_intent.succeeded', true, '{}'::jsonb)`,
+      ),
+    ).rejects.toThrow(/stripe_events_livemode_check/)
+  })
+
+  it('rejects a duplicate Stripe event id by primary key', async () => {
+    const insert = `insert into public.stripe_events (id, type, livemode, payload)
+                    values ('evt_dupe', 'payment_intent.succeeded', false, '{}'::jsonb)`
+    await db.query(insert)
+    await expect(db.query(insert)).rejects.toThrow(/stripe_events_pkey/)
+  })
+
+  it('cannot hold a reservation without a deadline', async () => {
+    const [res] = await restockAndActivate(db, 1)
+    await expect(
+      db.query('update public.reservations set expires_at = null where id = $1', [res!.reservation_id]),
+    ).rejects.toThrow(/reservation_activation_pairs|reservation_live_needs_deadline/)
+  })
+
+  it('cannot capture more than was authorised, or succeed on a partial capture', async () => {
+    const [res] = await restockAndActivate(db, 1)
+    await expect(
+      db.query('update public.payments set amount_captured_minor = $2 where reservation_id = $1', [
+        res!.reservation_id,
+        PRICE_MINOR + 1,
+      ]),
+    ).rejects.toThrow(/payment_captured_within_authorized/)
+
+    await expect(
+      db.query(
+        `update public.payments set status = 'succeeded', amount_captured_minor = $2 where reservation_id = $1`,
+        [res!.reservation_id, PRICE_MINOR - 1],
+      ),
+    ).rejects.toThrow(/payment_succeeded_is_fully_captured/)
+  })
+
+  it('rejects a non-positive price and a mis-cased currency', async () => {
+    await expect(
+      db.query('update public.products set price_minor = 0 where id = $1', [PRODUCT_ID]),
+    ).rejects.toThrow(/products_price_minor_check/)
+    await expect(
+      db.query(`update public.products set currency = 'USD' where id = $1`, [PRODUCT_ID]),
+    ).rejects.toThrow(/products_currency_check/)
+  })
+
+  it('stores only a hash of the purchase token', async () => {
+    const [res] = await restock(db, 1)
+    const stored = await one<{ token_hash: Buffer; matches: boolean }>(
+      db,
+      `select token_hash, token_hash = extensions.digest($2, 'sha256') as matches
+         from public.reservations where id = $1`,
+      [res!.reservation_id, res!.purchase_token],
+    )
+    expect(stored.matches).toBe(true)
+    expect(res!.purchase_token).toMatch(/^[0-9a-f]{64}$/)
+
+    // The plaintext appears nowhere in the reservations row.
+    const dump = await one<{ row: string }>(
+      db,
+      'select r::text as row from public.reservations r where id = $1',
+      [res!.reservation_id],
+    )
+    expect(dump.row).not.toContain(res!.purchase_token)
+  })
+
+  it('keeps inventory totals reconciled with reservation records', async () => {
+    await restockAndActivate(db, 3)
+    const check = await one<{ units: string; held_units: string; live_reservations: string }>(
+      db,
+      `select (select count(*) from public.inventory_units) as units,
+              (select count(*) from public.inventory_units where state = 'HELD') as held_units,
+              (select count(*) from public.reservations
+                where state in ('CREATING','HELD','CAPTURING','CLOSING')) as live_reservations`,
+    )
+    expect(Number(check.units)).toBe(3)
+    expect(Number(check.held_units)).toBe(3)
+    expect(Number(check.live_reservations)).toBe(3)
+  })
+
+  it('denies anonymous and authenticated roles any direct table access', async () => {
+    const leaks = await rows<{ table_name: string; grantee: string; privilege_type: string }>(
+      db,
+      `select table_name, grantee, privilege_type
+         from information_schema.role_table_grants
+        where table_schema = 'public'
+          and grantee in ('anon', 'authenticated')
+          and not (grantee = 'authenticated' and privilege_type = 'SELECT')`,
+    )
+    expect(leaks).toEqual([])
+
+    const anonGrants = await rows(
+      db,
+      `select table_name from information_schema.role_table_grants
+        where table_schema = 'public' and grantee = 'anon'`,
+    )
+    expect(anonGrants).toEqual([])
+  })
+
+  it('leaves row level security enabled on every table', async () => {
+    const unprotected = await rows<{ tablename: string }>(
+      db,
+      `select tablename from pg_tables
+        where schemaname = 'public' and rowsecurity = false`,
+    )
+    expect(unprotected).toEqual([])
+  })
+
+  it('exposes exactly one privileged function to anonymous callers', async () => {
+    const executable = await rows<{ routine_name: string }>(
+      db,
+      `select routine_name from information_schema.role_routine_grants
+        where routine_schema = 'public' and grantee = 'anon' and privilege_type = 'EXECUTE'
+        order by routine_name`,
+    )
+    expect(executable.map((r) => r.routine_name).sort()).toEqual(['get_reservation_by_token', 'is_admin'])
+  })
+
+  it('pins every SECURITY DEFINER function to an empty search_path', async () => {
+    const unsafe = await rows<{ proname: string }>(
+      db,
+      `select p.proname
+         from pg_proc p
+         join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public'
+          and p.prosecdef
+          and not coalesce(p.proconfig, '{}') @> array['search_path=""']
+        order by p.proname`,
+    )
+    expect(unsafe).toEqual([])
+  })
+})
