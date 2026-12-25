@@ -1,11 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
-
-interface Anchor {
-  /** The database's own time when this reservation was fetched. */
-  serverMs: number
-  /** A monotonic reading taken at the same instant. */
-  monotonicMs: number
-}
+import { useEffect, useState } from 'react'
 
 /**
  * A countdown anchored to the database's clock.
@@ -21,6 +14,9 @@ interface Anchor {
  *     `performance.now()`, which is monotonic and unaffected by wall-clock changes.
  *     `Date.now()` here would let a user move the countdown at will.
  *
+ * The anchor and the ticking both live inside the effect, so rendering stays pure: no refs
+ * are read and no clock is sampled while React is rendering.
+ *
  * Callers should still re-fetch periodically so that any residual drift -- including a
  * machine suspending and resuming -- is corrected from the authoritative source.
  *
@@ -29,23 +25,23 @@ interface Anchor {
  * clock can move money.
  */
 export function useRemainingMs(expiresAt: string | null, serverNow: string | null): number | null {
-  const anchor = useRef<Anchor | null>(null)
-  const [, tick] = useState(0)
+  const [remaining, setRemaining] = useState<number | null>(null)
 
   useEffect(() => {
-    if (serverNow) {
-      anchor.current = { serverMs: new Date(serverNow).getTime(), monotonicMs: performance.now() }
-      tick((n) => n + 1)
+    if (!expiresAt || !serverNow) {
+      setRemaining(null)
+      return
     }
-  }, [serverNow])
 
-  useEffect(() => {
-    if (!expiresAt) return
-    const id = setInterval(() => tick((n) => n + 1), 250)
+    const deadlineMs = new Date(expiresAt).getTime()
+    const serverMs = new Date(serverNow).getTime()
+    const monotonicAtAnchor = performance.now()
+    const compute = () => deadlineMs - (serverMs + (performance.now() - monotonicAtAnchor))
+
+    setRemaining(compute())
+    const id = setInterval(() => setRemaining(compute()), 250)
     return () => clearInterval(id)
-  }, [expiresAt])
+  }, [expiresAt, serverNow])
 
-  if (!expiresAt || !anchor.current) return null
-  const elapsed = performance.now() - anchor.current.monotonicMs
-  return new Date(expiresAt).getTime() - (anchor.current.serverMs + elapsed)
+  return remaining
 }

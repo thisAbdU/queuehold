@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Build (fails if the bundle cannot be produced)
+        run: npm run build
+        env:
+          VITE_SUPABASE_URL: http://127.0.0.1:54321
+          VITE_SUPABASE_ANON_KEY: ci-placeholder
+          VITE_STRIPE_PUBLISHABLE_KEY: pk_test_ci_placeholder
+      - name: Refuse to ship a secret in the browser bundle
+        run: |
+          set -euo pipefail
+          if grep -rEq '\b(sk|rk)_(test|live)_[A-Za-z0-9]{16,}|\bsb_secret_[A-Za-z0-9_-]{16,}|\bwhsec_[A-Za-z0-9]{16,}' dist/; then
+            echo "::error::a secret-shaped value is present in the production bundle"
+            exit 1
+          fi
+          echo "bundle clean"
+
+  integration:
+    name: Database, concurrency and payments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - run: npm ci
+      - name: Start Supabase
+        run: supabase start -x studio,imgproxy,pooler,vector,logflare
+      - name: Apply migrations and seed
+        run: supabase db reset --no-seed=false
+      - name: Integration tests against real PostgreSQL
+        run: npm test
+      - name: Stop Supabase
+        if: always()
+        run: supabase stop --no-backup
+
+  browser:
+    name: Browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - run: npm ci
+      - run: npx playwright install chromium --with-deps
+      - name: Start Supabase
+        run: supabase start -x studio,imgproxy,pooler,vector,logflare
+      - name: Apply migrations and seed
+        run: supabase db reset --no-seed=false
+      - name: Write browser environment
+        run: |
+          {
+            echo "VITE_SUPABASE_URL=http://127.0.0.1:54321"
+            echo "VITE_SUPABASE_ANON_KEY=$(supabase status -o env | sed -n 's/^PUBLISHABLE_KEY=//p' | tr -d '\"')"
+            echo "VITE_STRIPE_PUBLISHABLE_KEY=pk_test_ci_placeholder"
+          } > .env.local
+      # The [real-stripe] specs stay skipped here: CI has no Stripe credentials, and a
+      # test that silently passes without running is worse than no test.
+      - name: Browser tests
+        run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+      - name: Stop Supabase
+        if: always()
+        run: supabase stop --no-backup

@@ -99,10 +99,14 @@ do not set them yourself, the CLI rejects env names starting with `SUPABASE_`.
 ### 3. Webhook forwarding
 
 ```bash
-stripe listen --forward-to http://127.0.0.1:54321/functions/v1/stripe-webhook
+stripe listen \
+  --events payment_intent.amount_capturable_updated,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled,payment_intent.created \
+  --forward-to http://127.0.0.1:54321/functions/v1/stripe-webhook
 ```
 
-Copy the `whsec_…` it prints into `supabase/functions/.env`, then start the functions.
+`--events` is required by Stripe CLI 1.57+; without it the command exits with
+*"must specify events to forward"*. Copy the `whsec_…` it prints into
+`supabase/functions/.env`, then start the functions.
 
 ### 4. Run
 
@@ -150,6 +154,8 @@ is server-side and admin-only, and the tests assert the 1800-second default.
 ## Tests
 
 ```bash
+npm run verify         # lint + typecheck + integration tests
+npm run lint           # ESLint
 npm run typecheck      # TypeScript, strict
 npm test               # 129 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only

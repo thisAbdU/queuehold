@@ -50,7 +50,7 @@ export async function armAllocations(
   const outcomes: ArmOutcome[] = []
 
   for (const allocation of allocations) {
-    let intent: PaymentIntentView | null = null
+    let intent: PaymentIntentView
 
     try {
       intent = await provider.createIntent({
@@ -66,8 +66,10 @@ export async function armAllocations(
         // The response was lost. An intent may well exist at Stripe. Do NOT create another.
         // Try to find the existing one; if that fails too, leave the reservation in
         // CREATING with its operation pending and let the recovery worker replay the key.
-        intent = await provider.findIntentByReservation(allocation.reservation_id).catch(() => null)
-        if (!intent) {
+        const recovered = await provider
+          .findIntentByReservation(allocation.reservation_id)
+          .catch(() => null)
+        if (!recovered) {
           await db.scalar('defer_payment_operation', {
             p_reservation_id: allocation.reservation_id,
             p_kind: 'create_payment_intent',
@@ -77,6 +79,7 @@ export async function armAllocations(
           outcomes.push({ reservationId: allocation.reservation_id, status: 'deferred', detail: error.code })
           continue
         }
+        intent = recovered
       } else {
         const message = error instanceof Error ? error.message : String(error)
         const deferred = await db.scalar<string>('defer_payment_operation', {
