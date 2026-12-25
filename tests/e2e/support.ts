@@ -28,14 +28,27 @@ export async function withDb<T>(fn: (client: Client) => Promise<T>): Promise<T> 
   }
 }
 
-/** Truncate the application tables and replay the committed seed. Auth is left alone. */
+/**
+ * Reset the application tables and replay the committed seed. Auth is left alone.
+ *
+ * DELETE rather than TRUNCATE: TRUNCATE's ACCESS EXCLUSIVE locks deadlock against Supabase
+ * Realtime's change poller, which holds ACCESS SHARE on the same published tables. See
+ * tests/db/helpers.ts for the full reasoning.
+ */
 export async function resetScenario(): Promise<void> {
   const { readFileSync } = await import('node:fs')
+  const order = [
+    'audit_logs', 'notifications', 'payment_operations', 'stripe_events', 'payments',
+    'reservations', 'waitlist_entries', 'inventory_units', 'customers', 'products', 'rate_limits',
+  ]
   await withDb(async (client) => {
-    await client.query(`truncate
-      public.audit_logs, public.notifications, public.payment_operations, public.stripe_events,
-      public.payments, public.reservations, public.waitlist_entries, public.inventory_units,
-      public.customers, public.products, public.rate_limits restart identity cascade`)
+    for (const table of order) await client.query(`delete from public.${table}`)
+    for (const [table, column] of [
+      ['public.waitlist_entries', 'position'],
+      ['public.audit_logs', 'id'],
+    ]) {
+      await client.query('select setval(pg_get_serial_sequence($1, $2), 1, false)', [table, column])
+    }
     await client.query(readFileSync('supabase/seed.sql', 'utf8'))
   })
 }

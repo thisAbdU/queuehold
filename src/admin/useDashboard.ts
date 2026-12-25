@@ -104,6 +104,7 @@ export function useDashboard() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const firstPendingAt = useRef<number | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -121,12 +122,35 @@ export function useDashboard() {
 
     // Realtime tells us *that* something changed; we then re-read through RLS rather than
     // trusting the payload. Coalesced, because one restock fires a burst of changes.
+    //
+    // The coalescing is capped. A plain debounce is starved by a continuous stream --
+    // every event pushes the deadline out, so under sustained change the refresh never
+    // runs and the dashboard quietly stops updating. MAX_COALESCE guarantees a read.
+    const DEBOUNCE_MS = 250
+    const MAX_COALESCE_MS = 1000
+
+    const scheduleRefresh = () => {
+      const now = performance.now()
+      firstPendingAt.current ??= now
+
+      const run = () => {
+        pending.current = null
+        firstPendingAt.current = null
+        void refresh()
+      }
+
+      if (now - firstPendingAt.current >= MAX_COALESCE_MS) {
+        if (pending.current) clearTimeout(pending.current)
+        run()
+        return
+      }
+      if (pending.current) clearTimeout(pending.current)
+      pending.current = setTimeout(run, DEBOUNCE_MS)
+    }
+
     const channel = supabase.channel('queuehold-dashboard')
     for (const table of ['reservations', 'inventory_units', 'waitlist_entries', 'payments', 'audit_logs']) {
-      channel.on('postgres_changes', { event: '*', schema: 'public', table }, () => {
-        if (pending.current) clearTimeout(pending.current)
-        pending.current = setTimeout(() => void refresh(), 250)
-      })
+      channel.on('postgres_changes', { event: '*', schema: 'public', table }, scheduleRefresh)
     }
     void channel.subscribe()
 
@@ -134,6 +158,7 @@ export function useDashboard() {
     const beat = setInterval(() => void refresh(), 60_000)
     return () => {
       if (pending.current) clearTimeout(pending.current)
+      firstPendingAt.current = null
       clearInterval(beat)
       void supabase.removeChannel(channel)
     }

@@ -9,8 +9,76 @@ fixed. Nothing is invented to pad the list, and the "found by" column is literal
 - **AI-assisted testing** — found because a test or the toolchain failed.
 - **Human review** — found by Abdulfetah reading the code or running the application.
 
-As of Phase 1 the human review checkpoint has not happened yet, so no entry is attributed
-to human review. That will change.
+Entries HR-1 onwards were found by Abdulfetah during human review. Everything else was
+found by Claude, either by reading its own output or by running it.
+
+---
+
+## Human review
+
+### HR-1 · The countdown could be moved by anyone who changed their system clock
+
+**Severity:** medium (display integrity; no financial impact) · **Found by:** **Abdulfetah, human review** · **Commit:** `fix: anchor countdowns to a monotonic clock`
+
+**The question asked.** *"Does the countdown work properly without being dependent on the
+machine?"*
+
+**What the code claimed.** The hook carried a confident docstring: *"A browser clock that is
+wrong, or deliberately altered, changes only what this displays."* AI-11 had already fixed a
+frozen-countdown bug in the same file, so it had been read carefully once and signed off.
+
+**What was actually true.** Measured rather than reasoned about, by driving a real browser
+and manipulating its clock:
+
+| probe | before the fix |
+|---|---|
+| Clock wrong by +3 days **at page load** | `29:58` — correct |
+| Clock jumped **+20 minutes mid-session** | `29:56` → **`9:56`** |
+| Clock dragged **back one hour mid-session** | countdown gains an hour |
+| Re-syncs with the server while `HELD`? | **never** |
+
+**Why it was wrong.** The anchor defended against the wrong problem. It fixed the *starting
+point* using the server's `now()` — so a device whose clock is simply wrong is handled — but
+then measured elapsed time with `Date.now()`, which is wall-clock. A clock changed *after*
+load moves the countdown one-for-one. And because a live page never re-fetched, nothing ever
+corrected it.
+
+**What could have happened with real payments.** No money could move: the capture gate is
+`now() < expires_at` evaluated in PostgreSQL under a row lock, and a browser cannot reach it.
+But a customer could watch a countdown reading `25:00` while their reservation had already
+lapsed, click Pay, and be refused. Equally, dragging the clock backwards would show time
+that did not exist. The display is the only promise the customer can see, and it was
+breakable from the client.
+
+**The correction.**
+1. Elapsed time is measured with `performance.now()` — monotonic, unaffected by wall-clock
+   changes.
+2. A live reservation re-anchors from the server every 30 seconds, so residual drift —
+   including a laptop that suspended and resumed — is corrected from the authoritative
+   source instead of accumulating.
+3. The displayed clock reaching zero is not treated as a verdict: the page asks the server
+   once and renders whatever it is told.
+
+**The tests proving the correction.** Three in `tests/e2e/checkout.spec.ts`:
+*"ignores the device clock being wrong before the page even loads"*, *"ignores the device
+clock being changed while the page is open"* (forward twenty minutes, then back an hour),
+and *"asks the server for a verdict when the countdown reaches zero"*.
+
+The second was **run against the pre-fix implementation to confirm it fails**, and it does,
+by exactly the injected drift:
+
+```
+Expected: <= 1
+Received:    20.016666666666666
+```
+
+A regression test that has never been seen to fail is a guess.
+
+**What this says about the review process.** A comment asserting a property is not evidence
+of that property. This file had been read, reasoned about, and already corrected once —
+and the docstring made the wrong behaviour *less* likely to be questioned, not more. It took
+a human asking the blunt question, and then a real browser with a tampered clock, to settle
+it.
 
 ---
 
@@ -426,6 +494,66 @@ CSS-path selectors, the components were fixed: `Panel` now sets `aria-label`, an
 metric tiles render as a `<dl>` with `data-metric` hooks. The tests got stable selectors
 and screen-reader users got named landmarks — the test difficulty was pointing at a real
 accessibility gap.
+
+---
+
+---
+
+### Found while fixing HR-1 · The test harness deadlocked against the product's own Realtime feed
+
+**Severity:** high (as a verification defect) · **Found by:** AI-assisted testing
+
+Immediately after the HR-1 fix, 24 of 129 integration tests failed with `deadlock detected`.
+The suite had been green minutes earlier and nothing in `tests/db` had changed. The
+PostgreSQL log named both parties exactly:
+
+```
+Process 4075 waits for AccessExclusiveLock on relation 18508; blocked by process 3137.
+Process 3137 waits for AccessShareLock     on relation 18668; blocked by process 4075.
+  Process 4075: truncate public.audit_logs, public.notifications, … restart identity cascade
+  Process 3137: select * from realtime.list_changes($1, $2, $3, $4)
+```
+
+The harness reset itself with `TRUNCATE`, which takes `ACCESS EXCLUSIVE` on eleven tables.
+Supabase Realtime's change poller holds `ACCESS SHARE` on the same published tables and
+acquires them in a different order. A straightforward lock-ordering cycle.
+
+**Why it appeared only now.** Phase 4 was the first time anything *subscribed* to Realtime.
+Before the dashboard existed, `list_changes` had nothing to poll for and the two never
+contended. Adding a product feature destabilised the verification harness — and if this had
+surfaced in CI instead of locally, the obvious reading would have been "flaky tests, add a
+retry", which would have buried it.
+
+**The correction.** The reset now uses `DELETE` in foreign-key order, which needs only
+`ROW EXCLUSIVE` and cannot form a cycle with readers, and rewinds the identity sequences
+with `setval` on the sequences themselves so no table lock is taken at all. The tables hold
+tens of rows; the cost is irrelevant.
+
+**Verified:** 129 integration tests × 3 consecutive runs, and 20 browser tests × 3
+consecutive runs, with the dev server running and Realtime actively polling — the exact
+condition that produced the deadlock.
+
+---
+
+### Found in the same pass · A debounce that a busy system can starve
+
+**Severity:** medium · **Found by:** AI self-review, prompted by one intermittent failure
+
+The dashboard coalesced Realtime notifications with a plain trailing debounce:
+
+```ts
+if (pending.current) clearTimeout(pending.current)
+pending.current = setTimeout(() => void refresh(), 250)
+```
+
+Every event pushes the deadline out. Under a sustained stream of changes — which is exactly
+what a busy restock-and-sell period looks like — the refresh is never reached and the
+dashboard silently stops updating, while appearing connected. A single intermittent failure
+of the Realtime browser test was the only hint.
+
+**The correction.** The coalescing window is now capped: if the oldest pending notification
+is more than a second old, the read happens immediately regardless of continuing events.
+Bursts are still collapsed; starvation is not possible.
 
 ---
 

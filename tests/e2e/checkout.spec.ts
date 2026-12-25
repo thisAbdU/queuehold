@@ -1,6 +1,12 @@
 import { expect, test } from '@playwright/test'
 import { PRODUCT_ID, resetScenario, restockWithFakeIntents, withDb } from './support'
 
+/** "29:58" -> 29.966…, so assertions can allow for one tick of real elapsed time. */
+function minutes(clock: string | null): number {
+  const [m = '0', s = '0'] = (clock ?? '').split(':')
+  return Number(m) + Number(s) / 60
+}
+
 /**
  * The purchase page's states, driven from the database.
  *
@@ -39,6 +45,62 @@ test.describe('customer purchase page', () => {
     const first = await clock.textContent()
     await page.waitForTimeout(2200)
     expect(await clock.textContent()).not.toBe(first)
+  })
+
+  test('ignores the device clock being wrong before the page even loads', async ({ page }) => {
+    const [token] = await restockWithFakeIntents(1)
+    // This browser believes it is three days from now.
+    await page.addInitScript(() => {
+      const real = Date.now
+      Date.now = () => real() + 3 * 24 * 60 * 60 * 1000
+    })
+    await page.goto(`/r/${token}`)
+    await expect(page.locator('[aria-live="polite"]')).toHaveText(/^(2[89]|30):\d{2}$/)
+  })
+
+  test('ignores the device clock being changed while the page is open', async ({ page }) => {
+    const [token] = await restockWithFakeIntents(1)
+    await page.goto(`/r/${token}`)
+    const clock = page.locator('[aria-live="polite"]')
+    await expect(clock).toHaveText(/^(2[89]|30):\d{2}$/)
+    const before = (await clock.textContent())!
+
+    // A customer drags their system clock forward twenty minutes to see what happens,
+    // then backwards an hour to try to buy more time. Elapsed time is measured with a
+    // monotonic clock, so neither moves the countdown.
+    await page.evaluate(() => {
+      const real = Date.now
+      Date.now = () => real() + 20 * 60 * 1000
+    })
+    await page.waitForTimeout(900)
+    const forward = minutes(await clock.textContent())
+    expect(Math.abs(forward - minutes(before))).toBeLessThanOrEqual(1)
+
+    await page.evaluate(() => {
+      const real = Date.now
+      Date.now = () => real() - 60 * 60 * 1000
+    })
+    await page.waitForTimeout(900)
+    expect(Math.abs(minutes(await clock.textContent()) - minutes(before))).toBeLessThanOrEqual(1)
+  })
+
+  test('asks the server for a verdict when the countdown reaches zero', async ({ page }) => {
+    const [token] = await restockWithFakeIntents(1)
+    await page.goto(`/r/${token}`)
+    await expect(page.locator('[aria-live="polite"]')).toBeVisible()
+
+    // The deadline passes for real, and the page's own clock runs out.
+    await withDb((client) =>
+      client.query(`update public.reservations set expires_at = now() - interval '1 second'`),
+    )
+    await page.evaluate(() => {
+      const origin = performance.now.bind(performance)
+      performance.now = () => origin() + 31 * 60 * 1000
+    })
+
+    // The page does not decide. It asks, and reports what it is told.
+    await expect(page.getByText('Your reservation has ended')).toBeVisible()
+    await expect(page.locator('form')).toHaveCount(0)
   })
 
   test('reports a lapsed reservation as ended even with no worker running', async ({ page }) => {

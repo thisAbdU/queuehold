@@ -35,6 +35,11 @@ and both serialise on the same lock, so **exactly at the deadline, expiration wi
 who loses the race may briefly see a pending hold; it is voided and never becomes a charge.
 Refunds are not used as an overselling control.
 
+**The countdown cannot be gamed from the browser.** It starts from the server's `now()`,
+measures elapsed time with a monotonic clock so changing the device clock mid-session does
+nothing, re-anchors from the server every 30 seconds, and asks the server for a verdict when
+it reaches zero. It is still only a display — the database decides, under lock, every time.
+
 **Nothing is released while an outcome is unknown.** A timer reaching zero moves a
 reservation to `CLOSING`, not to released. The jacket goes back in the pool only once Stripe
 confirms the authorisation is dead. Ambiguous results quarantine it for a human.

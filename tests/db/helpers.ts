@@ -12,7 +12,7 @@ export const DEFAULT_TTL_SECONDS = 1800
 
 const SEED_SQL = readFileSync('supabase/seed.sql', 'utf8')
 
-const TABLES = [
+const RESET_ORDER = [
   'audit_logs',
   'notifications',
   'payment_operations',
@@ -24,6 +24,12 @@ const TABLES = [
   'customers',
   'products',
   'rate_limits',
+]
+
+/** Identity sequences, rewound on the sequence itself so no table lock is taken. */
+const RESET_SEQUENCES: [string, string][] = [
+  ['public.waitlist_entries', 'position'],
+  ['public.audit_logs', 'id'],
 ]
 
 /** A dedicated connection. Concurrency tests need real, separate backends. */
@@ -42,9 +48,24 @@ export async function withClients<T>(n: number, fn: (clients: Client[]) => Promi
   }
 }
 
-/** Truncate everything and replay the committed seed. No test invents its own fixture. */
+/**
+ * Reset to the committed seed.
+ *
+ * DELETE rather than TRUNCATE, deliberately. TRUNCATE takes ACCESS EXCLUSIVE on every
+ * table at once; Supabase Realtime's `realtime.list_changes` poller holds ACCESS SHARE on
+ * the same published tables and acquires them in a different order, so the two deadlock
+ * against each other. DELETE needs only ROW EXCLUSIVE, which cannot form a cycle with
+ * readers. The tables hold tens of rows, so the cost is irrelevant.
+ *
+ * Children first, so the ON DELETE RESTRICT foreign keys are satisfied without CASCADE.
+ */
 export async function resetScenario(db: Client): Promise<void> {
-  await db.query(`truncate ${TABLES.map((t) => `public.${t}`).join(', ')} restart identity cascade`)
+  for (const table of RESET_ORDER) {
+    await db.query(`delete from public.${table}`)
+  }
+  for (const [table, column] of RESET_SEQUENCES) {
+    await db.query(`select setval(pg_get_serial_sequence($1, $2), 1, false)`, [table, column])
+  }
   await db.query(SEED_SQL)
 }
 

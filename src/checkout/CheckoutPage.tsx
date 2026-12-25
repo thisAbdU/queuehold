@@ -29,8 +29,7 @@ function Shell({ children }: { children: React.ReactNode }) {
   )
 }
 
-function Deadline({ reservation }: { reservation: PublicReservation }) {
-  const remaining = useRemainingMs(reservation.expires_at, reservation.server_now)
+function Deadline({ remaining }: { remaining: number | null }) {
   if (remaining === null) return null
   const expired = remaining <= 0
   const urgent = remaining < 5 * 60_000
@@ -115,6 +114,8 @@ export function CheckoutPage({ token }: { token: string }) {
     void refresh()
   }, [refresh])
 
+  const remaining = useRemainingMs(reservation?.expires_at ?? null, reservation?.server_now ?? null)
+
   // While the server is still resolving a payment, keep asking. The browser never decides.
   const pendingServerWork =
     reservation?.effective_state === 'CREATING' || reservation?.effective_state === 'CAPTURING'
@@ -123,6 +124,23 @@ export function CheckoutPage({ token }: { token: string }) {
     const id = setInterval(() => void refresh(), 3000)
     return () => clearInterval(id)
   }, [pendingServerWork, refresh])
+
+  // Re-anchor on the server's clock while the reservation is live, so drift -- including a
+  // machine that suspended and resumed -- is corrected from the authoritative source
+  // rather than accumulating locally.
+  const isLive = reservation?.effective_state === 'HELD'
+  useEffect(() => {
+    if (!isLive) return
+    const id = setInterval(() => void refresh(), 30_000)
+    return () => clearInterval(id)
+  }, [isLive, refresh])
+
+  // The displayed countdown reaching zero is not the verdict. Ask the server for its view
+  // exactly once, and let that decide what this page becomes.
+  const ranOut = isLive && remaining !== null && remaining <= 0
+  useEffect(() => {
+    if (ranOut) void refresh()
+  }, [ranOut, refresh])
 
   const options = useMemo(
     () =>
@@ -180,7 +198,7 @@ export function CheckoutPage({ token }: { token: string }) {
     <Shell>
       <Panel className="overflow-hidden">
         <Product reservation={reservation} />
-        {state === 'HELD' && <Deadline reservation={reservation} />}
+        {state === 'HELD' && <Deadline remaining={remaining} />}
 
         <div className="px-4 py-4">
           {state === 'SOLD' && (
