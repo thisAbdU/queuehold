@@ -173,6 +173,13 @@ The real-Stripe browser journey is gated so it cannot pass by accident:
 E2E_REAL_STRIPE=1 npx playwright test tests/e2e/payment.spec.ts
 ```
 
+And a full reconciliation of Stripe's own records against Supabase — a capture that must
+take exactly the right amount, and an expired authorisation that must take nothing:
+
+```bash
+node scripts/verify-stripe.mjs
+```
+
 Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESULTS.md)**.
 
 ## Known limitations
@@ -193,6 +200,9 @@ Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESU
 - Rate limiting is a fixed-window counter in PostgreSQL, keyed on `x-forwarded-for`. Fine for
   this assessment, not a substitute for an edge WAF.
 - Email delivery is simulated unless `RESEND_API_KEY` is set. The dashboard always says which.
+- Stripe's Payment Element shows Bank and Klarna tabs even though the PaymentIntent is
+  card-only. Stripe **rejects** a non-card confirmation server-side (verified), so this is
+  UI noise rather than a money risk — but a customer who picked one would see an error.
 - No reservation has been left to lapse over a real thirty minutes; expiry tests move
   `expires_at` directly. The arithmetic is asserted, the wall-clock wait is not.
 

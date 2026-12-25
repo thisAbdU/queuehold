@@ -41,6 +41,12 @@ export default tseslint.config(
     },
   },
 
+  // Verification scripts are plain Node ESM.
+  {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { globals: { ...globals.node } },
+  },
+
   // Edge Functions run on Deno, which the Node globals list does not describe.
   {
     files: ['supabase/functions/**/*.ts'],

@@ -15,18 +15,56 @@ import { REAL_STRIPE, resetScenario, signIn, withDb } from './support'
  */
 test.describe('[real-stripe] purchase journey', () => {
   test.skip(!REAL_STRIPE, 'needs real Stripe test credentials (set E2E_REAL_STRIPE=1)')
+  // Real network round trips to Stripe: creation, authorisation, capture. The default
+  // 30s budget is shorter than the per-assertion waits these legitimately need.
+  test.describe.configure({ timeout: 180_000 })
 
   test.beforeEach(async () => {
     await resetScenario()
   })
 
+  /**
+   * Stripe renders several iframes titled "Secure payment input frame", so selecting by
+   * title is ambiguous. Find the one that actually holds the card inputs instead.
+   */
+  async function cardFrame(page: import('@playwright/test').Page) {
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      for (const frame of page.frames()) {
+        const found = await frame
+          .locator('input[name="number"]')
+          .count()
+          .catch(() => 0)
+        if (found > 0) return frame
+      }
+      await page.waitForTimeout(250)
+    }
+    throw new Error('Stripe card input frame never appeared')
+  }
+
   async function fillCard(page: import('@playwright/test').Page, number: string) {
-    const frame = page.frameLocator('iframe[title="Secure payment input frame"]')
-    await frame.getByPlaceholder('1234 1234 1234 1234').fill(number)
-    await frame.getByPlaceholder('MM / YY').fill('12 / 34')
-    await frame.getByPlaceholder('CVC').fill('123')
-    const postal = frame.getByPlaceholder('12345')
+    const frame = await cardFrame(page)
+    await frame.locator('input[name="number"]').fill(number)
+    await frame.locator('input[name="expiry"]').fill('12 / 34')
+    await frame.locator('input[name="cvc"]').fill('123')
+    const postal = frame.locator('input[name="postalCode"]')
     if (await postal.count()) await postal.fill('12345')
+  }
+
+  /**
+   * The Payment Element keeps growing as Link and wallet blocks load, which pushes the
+   * pay button below the fold and shifts it under Playwright's feet mid-click. Scroll to
+   * it, let the layout settle, then click -- and confirm the click actually took by
+   * waiting for the button's own busy state.
+   */
+  async function pay(page: import('@playwright/test').Page) {
+    const button = page.getByRole('button', { name: /^Pay / })
+    await button.scrollIntoViewIfNeeded()
+    await page.waitForTimeout(500)
+    await button.click()
+    await expect(
+      page.getByRole('button', { name: /Authorising|Confirming/ }),
+    ).toBeVisible({ timeout: 15_000 })
   }
 
   test('restocks, pays with a test card, and records exactly one capture', async ({ page, context }) => {
@@ -50,13 +88,13 @@ test.describe('[real-stripe] purchase journey', () => {
     await inbox.locator('li').first().getByRole('button', { name: 'Reveal' }).click()
     const url = await inbox.locator('li').first().locator('code').textContent()
     const shop = await context.newPage()
-    await shop.goto(url!.trim())
+    await shop.goto(url!.trim(), { waitUntil: 'domcontentloaded' })
 
     await expect(shop.getByText('Reserved for you')).toBeVisible()
     await fillCard(shop, '4242424242424242')
-    await shop.getByRole('button', { name: /^Pay / }).click()
+    await pay(shop)
 
-    await expect(shop.getByText('Payment confirmed')).toBeVisible({ timeout: 45_000 })
+    await expect(shop.getByText('Payment confirmed')).toBeVisible({ timeout: 60_000 })
 
     // The money moved exactly once, and our records agree.
     const after = await withDb(async (client) => {
@@ -90,11 +128,11 @@ test.describe('[real-stripe] purchase journey', () => {
     await inbox.locator('li').first().getByRole('button', { name: 'Reveal' }).click()
     const url = await inbox.locator('li').first().locator('code').textContent()
     const shop = await context.newPage()
-    await shop.goto(url!.trim())
+    await shop.goto(url!.trim(), { waitUntil: 'domcontentloaded' })
 
     // Stripe's always-declines test card.
     await fillCard(shop, '4000000000000002')
-    await shop.getByRole('button', { name: /^Pay / }).click()
+    await pay(shop)
     await expect(shop.getByRole('status')).toContainText(/declined|could not be authorised/i, {
       timeout: 45_000,
     })
@@ -123,7 +161,7 @@ test.describe('[real-stripe] purchase journey', () => {
     await inbox.locator('li').first().getByRole('button', { name: 'Reveal' }).click()
     const url = await inbox.locator('li').first().locator('code').textContent()
     const shop = await context.newPage()
-    await shop.goto(url!.trim())
+    await shop.goto(url!.trim(), { waitUntil: 'domcontentloaded' })
     await expect(shop.getByText('Reserved for you')).toBeVisible()
 
     // The deadline passes while the customer is filling in their card.
@@ -137,7 +175,7 @@ test.describe('[real-stripe] purchase journey', () => {
     )
 
     await fillCard(shop, '4242424242424242')
-    await shop.getByRole('button', { name: /^Pay / }).click()
+    await pay(shop)
 
     // The authorisation may succeed at Stripe; the capture must not.
     await expect(shop.getByText(/reservation ran out|reservation has ended/)).toBeVisible({

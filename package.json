@@ -14,7 +14,8 @@
     "db:reset": "supabase db reset",
     "functions": "supabase functions serve --env-file supabase/functions/.env",
     "lint": "eslint .",
-    "verify": "npm run lint && npm run typecheck && npm test"
+    "verify": "npm run lint && npm run typecheck && npm test",
+    "verify:stripe": "node scripts/verify-stripe.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

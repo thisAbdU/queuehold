@@ -48,7 +48,14 @@ Date: 2026-12-25.
 | 4 | README, screenshots, documentation | ~0h 10m | |
 | 4 | **Human review checkpoint — inspect the interface** | *pending* | |
 
-**Phase 0–4 assistant time so far: ~4h 31m.**
+| 5 | ESLint setup and the defects it found | ~0h 08m | |
+| 5 | GitHub Actions workflow | ~0h 06m | Committed, never executed on GitHub |
+| 5 | Stripe CLI wiring, webhook forwarding, account mismatch | ~0h 12m | See AI-13 |
+| 5 | Debugging the real-Stripe browser journey | ~0h 14m | Payment Element layout shift, not an app defect |
+| 5 | Reconciliation script and real Stripe verification | ~0h 13m | `scripts/verify-stripe.mjs` |
+| 5 | Documentation | ~0h 10m | |
+| 5 | **Human review checkpoint — verification evidence** | *pending* | |
 
-Remaining phases (5 verification incl. real Stripe, 6 independent review) are not yet
-started and have no recorded time.
+**Phase 0–5 assistant time so far: ~5h 34m.**
+
+Phase 6 (independent code review) is not yet started and has no recorded time.

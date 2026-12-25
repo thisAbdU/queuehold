@@ -443,36 +443,122 @@ Earlier, the same endpoint was shown to reject a forged signature, a signature m
 different secret, a body modified after signing, and a replayed signature outside the
 tolerance window.
 
-### Real Stripe — payment path **NOT YET RUN**
+### Real Stripe — payment path **VERIFIED**
 
-`STRIPE_SECRET_KEY` in `supabase/functions/.env` is still the placeholder, so the
-application has never created a PaymentIntent of its own. Everything below is therefore
-**unverified against the live test API**:
+Executed 2026-12-26 against Stripe test mode with the application's own secret key.
+Reproduce with `node scripts/verify-stripe.mjs`.
 
-| | status |
+**PaymentIntent creation**, verified by reading each intent back from Stripe:
+
+```
+pi_3Uqg5G…  status=requires_payment_method  capture=manual  amt=18900 usd
+            live=false  methods=["card"]  meta.reservation=MATCHES
+pi_3Uqg5H…  (same)
+pi_3Uqg5I…  (same)
+```
+
+**Authorisation → manual capture → reconciliation:**
+
+```
+after authorisation : stripe status = requires_capture | amount_capturable = 18900
+our /pay endpoint   : sold
+after capture       : stripe status = succeeded | amount_received = 18900
+stripe charge       : ch_3UqgIo0geezrkSdJ1mVwKcg6 | captured = true | amount_captured = 18900 usd
+supabase            : reservation = SOLD | payment = succeeded | captured = 18900 | jacket = SOLD
+RECONCILES          : YES
+```
+
+**Expired authorisation → cancellation at Stripe → jacket released:**
+
+```
+authorised          : stripe status = requires_capture | hold = 18900
+worker              : {"claimed":1,"expired":1,"quarantined":0}  reallocated = 1
+after cancellation  : stripe status = canceled | amount_received = 0
+stripe charge       : captured = false | amount_captured = 0
+supabase            : reservation = EXPIRED | payment = canceled | jacket reallocated to position 4
+NO MONEY TAKEN      : YES
+```
+
+The customer who lost the race had a real 18900 hold on their card. It was **voided, not
+captured** — `amount_received = 0`, `captured = false` — which is the whole point of manual
+capture.
+
+**Real webhooks about our own PaymentIntents:**
+
+```
+evt_3UqgIo…1nsd  payment_intent.created                   ignored    livemode=f
+evt_3UqgIo…1tDY  payment_intent.amount_capturable_updated processed  livemode=f
+evt_3UqgIo…1pCu  payment_intent.succeeded                 processed  livemode=f
+evt_3UqgIo…0Q85  payment_intent.canceled                  processed  livemode=f
+```
+
+`amount_capturable_updated` and `succeeded` both arrived **after** `/pay` had already
+captured. Ledger afterwards: **1 sold, 18900 captured, 4 payments** — unchanged. The
+backup path did not double-charge.
+
+**Event resend (duplicate delivery), real Stripe:**
+
+```
+$ stripe events resend evt_3UqgIo0geezrkSdJ1pCuZVZd   (×3)
+
+our endpoint:  …"status":"processed"     ← first delivery
+               …"status":"duplicate"     ← resend 1
+               …"status":"duplicate"     ← resend 2
+               …"status":"duplicate"     ← resend 3
+listener:      <-- [200] ×4
+
+ledger before: 1 sold | 18900 captured
+ledger after : 1 sold | 18900 captured
+```
+
+**The `[real-stripe]` Playwright journey — 3/3 passed:**
+
+| spec | result |
 |---|---|
-| PaymentIntent creation by the application | not run |
-| Card authorisation through Payment Element | not run |
-| Successful manual capture | not run |
-| Cancellation of an expired authorisation | not run |
-| Final Stripe charge amounts reconciled against Supabase records | not run |
-| Webhook events about **our own** PaymentIntents | not run |
-| The three `[real-stripe]` Playwright specs | skipped |
+| Restock → pay `4242…` → exactly one capture, dashboard updates live | passed |
+| Declined `4000…0002` → reservation stays payable, **no second intent**, 0 captured | passed |
+| Expired link + valid card → cannot take money, 0 captured, 0 sold | passed |
+
+**Card-only restriction, verified by attacking it:**
+
+```
+intent payment_method_types: ["card"]
+confirm with Klarna  -> REJECTED: The PaymentMethod provided (klarna) is not allowed
+                        for this PaymentIntent.
+intent status after  : requires_payment_method  (unchanged, still card-payable)
+```
 
 ---
 
 ## Not yet run
 
-**Not claimed to pass anywhere:**
+Still **not** claimed to pass anywhere:
 
-- **Real Stripe test-mode verification.** No call has been made to `api.stripe.com`. Nothing
-  in this repository has yet proven that a real PaymentIntent is created, authorised,
-  captured or cancelled. The Stripe CLI is not installed on this machine. Phase 5.
-- **Stripe-forwarded webhooks** (`stripe listen`). The signature path is verified with real
-  HMAC and the endpoint is verified under Deno, but no event has arrived from Stripe itself.
-- **A real 30-minute reservation actually elapsing.** Every expiry test moves `expires_at`
-  directly rather than waiting. The deadline arithmetic is asserted (`expires_at −
-  activated_at = 1800s`), but no reservation has been left to lapse in real time.
-- The `[real-stripe]` browser journey (3 specs) — written and gated, **never executed**.
-- Lint and GitHub Actions CI — Phase 5, not written.
-- Real email delivery via Resend — the adapter exists; only the simulated branch has run.
+- **A real thirty-minute reservation elapsing in wall-clock time.** Every expiry test moves
+  `expires_at` directly. The arithmetic is asserted (`expires_at − activated_at` is exactly
+  1800s, verified against the database), and expiry has been exercised against real Stripe
+  — but no reservation has been left to run down for half an hour.
+- **The GitHub Actions workflow has never executed.** `.github/workflows/ci.yml` is
+  committed and its steps all pass locally, but nothing has run on GitHub's runners. The
+  first push will be its first real execution.
+- **Real email delivery via Resend.** The adapter is written and the `live` branch is
+  unexercised; only `simulated` delivery has run.
+- **Stripe's 24-hour idempotency-key expiry.** The quarantine-rather-than-retry path for
+  operations older than the retention window is covered by simulated tests only; waiting a
+  real 24 hours was not done.
+- **Load or soak testing.** Concurrency is proven correct, not fast. No throughput figure
+  is claimed.
+
+## Observed, not a defect, worth knowing
+
+**Stripe's Payment Element offers Bank and Klarna tabs** even though the PaymentIntent is
+created with `allowed_payment_method_types: ['card']`. Confirmed harmless by attacking it:
+Stripe rejects a non-card confirmation outright (`The PaymentMethod provided (klarna) is
+not allowed for this PaymentIntent`) and the intent stays `requires_payment_method`, still
+payable by card. So the money path is enforced server-side; the extra tabs are UI noise
+that would show a customer an error if selected. Recorded as a known limitation rather
+than worked around.
+
+**The Stripe CLI and the secret key can belong to different accounts.** They did here, and
+`stripe listen` silently forwarded a different account's events — see AI-13 in
+`docs/AI-REVIEW.md`. `stripe listen --api-key "$STRIPE_SECRET_KEY"` pins them together.

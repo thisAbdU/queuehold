@@ -557,6 +557,87 @@ Bursts are still collapsed; starvation is not possible.
 
 ---
 
+---
+
+## Phase 5 — verification
+
+### AI-13 · "Webhooks verified" would have been false
+
+**Severity:** high (as a verification defect) · **Found by:** AI-assisted testing · **Commit:** `test: verify against real Stripe test mode`
+
+**What happened.** Early in Phase 5, before the application's own secret key was available,
+`stripe trigger payment_intent.succeeded` was used to prove the webhook endpoint. It worked:
+a real Stripe event, a real Stripe signature, a 200 response, a row in `stripe_events`. That
+result was written into `docs/TEST-RESULTS.md` as *"Real Stripe — webhook path VERIFIED"*.
+
+It was true, and it was also misleading.
+
+**Why.** Once the real secret key arrived and the application created its own
+PaymentIntents, `stripe_events` stayed **empty**. The reason is visible in the object ids:
+the intents were `pi_3Uqg5G0geezrkSdJ…` while the CLI was logged into
+`acct_1TSjNC1CsaSHpF8D` and had been emitting `evt_3Uqfrc1CsaSHpF8D…`. **The Stripe CLI and
+the secret key belonged to different Stripe accounts.** `stripe listen` was faithfully
+forwarding a different account's events to our endpoint, and our endpoint was faithfully
+ignoring them as unknown PaymentIntents — which is exactly correct behaviour, and exactly
+why nothing looked wrong.
+
+**How it was discovered.** Querying `stripe_events` after a successful real capture and
+finding zero rows, then comparing account fragments in the object ids.
+
+**What could have happened with real payments.** The webhook is the *backup* path: it is
+what captures a payment when the customer's browser dies after authorising, and what
+reconciles a capture whose response was lost. Deployed with a mismatched endpoint, every
+one of those recoveries would silently never happen. Reservations would sit in `CAPTURING`
+until the worker's bounded retries quarantined them, and customers who had authorised
+successfully would be told their payment was being checked by hand.
+
+Worse is what it does to the evidence: a webhook endpoint that correctly ignores a foreign
+account's events looks *identical* to one that is working. Signature verification passes.
+Responses are 200. Rows appear in `stripe_events`. Only the absence of rows for your **own**
+payments gives it away, and nothing prompts you to look for an absence.
+
+**The correction.** `stripe listen --api-key "$STRIPE_SECRET_KEY" …` pins the listener to
+the account that owns the key. Documented in the README, and the signing secret is taken
+from that listener.
+
+**The evidence proving the correction.** After the fix, real events about our own intents
+arrive and are handled:
+
+```
+evt_3UqgIo…1tDY  payment_intent.amount_capturable_updated  processed
+evt_3UqgIo…1pCu  payment_intent.succeeded                  processed
+evt_3UqgIo…0Q85  payment_intent.canceled                   processed
+```
+
+with the ledger unchanged at 1 sold / 18900 captured, because `/pay` had already captured.
+
+**The lesson for this assessment.** The first "VERIFIED" claim was reached by running a real
+command and reading a real success. It was still wrong, because the test proved the endpoint
+could handle *an* event, not *its own* events. Verification has to assert on the thing you
+actually care about, and "no rows appeared" is a result that has to be looked for
+deliberately — nothing fails to tell you about it.
+
+---
+
+### A Playwright finding that was NOT an application defect
+
+The real-Stripe journey failed for some time at the Pay button, and it would have been easy
+to conclude the payment flow was broken. Driving the page manually showed the opposite:
+`form.requestSubmit()` produced a real authorisation, a real capture and a `SOLD`
+reservation.
+
+The cause was that Stripe's Payment Element keeps growing as its Link and wallet blocks
+load — the pay button ends up at y≈1010 on a 720px viewport — so the element shifted out
+from under Playwright's click between the hit-test and the click itself. The fix was in the
+test (scroll, let layout settle, click, then assert the button entered its busy state), not
+in the application.
+
+Recorded because the instinct when a payment test fails is to go looking for a payment bug,
+and an hour could have been lost there. Driving the thing by hand first is cheaper than
+reasoning about it.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than
