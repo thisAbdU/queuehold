@@ -373,6 +373,94 @@ Anonymous callers are refused at the **grant** level, before RLS is even consult
 
 ---
 
+## Phase 5 — verification
+
+### Static checks
+
+```
+$ npm run lint       # ESLint + typescript-eslint
+(clean)
+
+$ npm run typecheck  # TypeScript strict, covering src/, tests/ and _shared/
+(clean)
+
+$ npm run build
+dist/assets/index-*.js   479 kB │ gzip: 137 kB
+```
+
+### Full suites
+
+```
+$ npm test
+ Test Files  8 passed (8)
+      Tests  129 passed (129)
+
+$ npx playwright test
+  20 passed
+   3 skipped   ([real-stripe])
+```
+
+### Real Stripe — webhook path **VERIFIED**
+
+Executed 2026-12-26 against Stripe test mode, account `acct_1TSjNC1CsaSHpF8D`,
+API version `2026-04-22.dahlia`, Stripe CLI 1.57.0. Events originated at Stripe and were
+signed by Stripe — nothing here is simulated.
+
+```
+$ stripe listen --events payment_intent.amount_capturable_updated,payment_intent.succeeded,\
+    payment_intent.payment_failed,payment_intent.canceled,payment_intent.created \
+    --forward-to http://127.0.0.1:54321/functions/v1/stripe-webhook
+
+$ stripe trigger payment_intent.succeeded
+Trigger succeeded!
+
+stripe listen:
+  --> payment_intent.succeeded [evt_…]
+  --> payment_intent.created   [evt_…]
+  <-- [200] POST http://127.0.0.1:54321/functions/v1/stripe-webhook
+  <-- [200] POST http://127.0.0.1:54321/functions/v1/stripe-webhook
+
+edge runtime:
+  {"fn":"stripe-webhook","event":"webhook.unknown_payment_intent","event_id":"evt_3Uqfrc…"}
+  {"fn":"stripe-webhook","event":"webhook.handled","type":"payment_intent.succeeded","status":"ignored"}
+
+public.stripe_events:
+           type           | status  | attempts | livemode
+  payment_intent.created  | ignored |        1 | f
+  payment_intent.succeeded| ignored |        1 | f
+```
+
+What this proves, for real:
+
+- **Signature verification works against genuine Stripe signatures** on the Deno runtime,
+  using `constructEventAsync` with an explicit SubtleCrypto provider.
+- An event naming a PaymentIntent we have never heard of is **ignored, not trusted** —
+  the resolution goes through our own `payments` table, never event metadata.
+- `livemode` is recorded as `false` and the CHECK constraint would have rejected anything else.
+- The endpoint returns 200 only after the effect is committed.
+
+Earlier, the same endpoint was shown to reject a forged signature, a signature made with a
+different secret, a body modified after signing, and a replayed signature outside the
+tolerance window.
+
+### Real Stripe — payment path **NOT YET RUN**
+
+`STRIPE_SECRET_KEY` in `supabase/functions/.env` is still the placeholder, so the
+application has never created a PaymentIntent of its own. Everything below is therefore
+**unverified against the live test API**:
+
+| | status |
+|---|---|
+| PaymentIntent creation by the application | not run |
+| Card authorisation through Payment Element | not run |
+| Successful manual capture | not run |
+| Cancellation of an expired authorisation | not run |
+| Final Stripe charge amounts reconciled against Supabase records | not run |
+| Webhook events about **our own** PaymentIntents | not run |
+| The three `[real-stripe]` Playwright specs | skipped |
+
+---
+
 ## Not yet run
 
 **Not claimed to pass anywhere:**
