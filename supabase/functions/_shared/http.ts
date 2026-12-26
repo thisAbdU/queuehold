@@ -34,13 +34,23 @@ export function preflight(req: Request): Response | null {
  * the rate limiter free to bypass: send a different value each request and every request
  * gets its own bucket. Verified: twelve requests from one machine produced twelve buckets.
  *
- * The LAST entry is the one appended by our own gateway from the real socket address, so
- * that is the only part a caller cannot forge.
+ * So only an edge-assigned value is usable. Two of them, in order of precision:
+ *
+ *  1. `cf-connecting-ip`, which the edge OVERWRITES on ingress with the real client
+ *     address. Unforgeable and per-client, so each caller gets its own bucket.
+ *  2. The LAST X-Forwarded-For hop, appended by the nearest proxy from the real socket
+ *     address. Also unforgeable, but it names a *proxy* rather than the client, so behind
+ *     more than one hop it collapses every caller into one shared bucket. Correct but
+ *     blunt -- it is the fallback, not the first choice, because one abusive client
+ *     sharing a bucket with everyone else is a denial of service against the rest.
+ *
+ * `unknown` is the local-development case: no edge, so one bucket, which is fine.
  */
 export function callerKey(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for')
-  const hops = forwarded?.split(',').map((h) => h.trim()).filter(Boolean) ?? []
-  return hops[hops.length - 1] || req.headers.get('cf-connecting-ip') || 'unknown'
+  const edgeIp = req.headers.get('cf-connecting-ip')?.trim()
+  if (edgeIp) return edgeIp
+  const hops = req.headers.get('x-forwarded-for')?.split(',').map((h) => h.trim()).filter(Boolean) ?? []
+  return hops[hops.length - 1] || 'unknown'
 }
 
 export async function withinRateLimit(

@@ -13,7 +13,7 @@ run is listed under *Not yet run* and is never described as passing.
 | npm | 10.9.8 |
 | Supabase CLI | 2.54.11 |
 | Database | PostgreSQL 17.6, local Supabase stack via Docker 29.8.1 |
-| Vitest | 2.1.9 |
+| Vitest | 2.1.9 for Phases 1–3; upgraded to 5.1.2 with the Vite 8 / React 19 toolchain in Phase 4. Every output below is quoted from the run that produced it, so the banner version changes mid-document. |
 
 Tests run against a **real local PostgreSQL instance** over **separate client connections**.
 No database is mocked anywhere in this suite.
@@ -54,7 +54,7 @@ $ npm run test:db
 |---|---|---|
 | Constraint-level invariants | `invariants.test.ts` | 18 tests writing **directly to tables as superuser**, bypassing all application code. Second allocation of a jacket, second sale of a jacket, second live reservation per customer, second PaymentIntent per reservation, duplicate intent id across reservations, live-mode payment, live-mode event, duplicate event id, held-without-deadline, over-capture, partial-capture-marked-succeeded, non-positive price, mis-cased currency. |
 | Token handling | `invariants.test.ts` | Reservation stores only the SHA-256; the plaintext appears nowhere in the row. Tokens are 64 hex chars. |
-| Access control | `invariants.test.ts` | `anon` holds zero table grants; RLS enabled on all 12 tables; exactly two functions executable by `anon`; all 13 SECURITY DEFINER functions pin `search_path = ''`. |
+| Access control | `invariants.test.ts` | `anon` holds zero table grants; RLS enabled on all 12 tables; `anon` can execute **no function at all** (the Phase 1 grant on `get_reservation_by_token` was removed in Phase 6 — nothing used it, the page always went through the `checkout` Edge Function); every SECURITY DEFINER function pins `search_path = ''`. |
 | FIFO correctness | `allocation.test.ts` | 50 waiting, 3 restocked → positions 1–3 get them, position 4 stays `WAITING`, 47 still waiting. |
 | **50-way allocation race** | `allocation.test.ts` | **50 separate PostgreSQL connections** calling `allocate_available_inventory` simultaneously against 3 jackets → exactly 3 reservations, 3 distinct units, 3 distinct customers, and they are still the first three in line. |
 | Concurrent restock | `allocation.test.ts` | 10 concurrent `restock_inventory` calls → 10 units, 10 distinct customers, no serial collision. |
@@ -585,6 +585,170 @@ via the webhook backup path, misdirected PaymentIntents, and overselling.
 
 ---
 
+## Phase 7 — second review pass
+
+A second adversarial pass over the whole repository, plus a re-run of every suite from a
+clean `supabase db reset`. Two real defects, both reproduced before being fixed, and four
+documentation statements that had drifted away from the committed code.
+
+Run on 2026-12-26 with Node v22.23.2, Supabase CLI 2.54.11, Vitest 5.1.2,
+Playwright 1.66.1, Stripe CLI 1.57.0, PostgreSQL 17.6.
+
+### Migrations re-applied from scratch
+
+```
+$ supabase db reset
+Applying migration 20261225120000_schema.sql...
+Applying migration 20261225120100_functions.sql...
+Applying migration 20261225120200_rls.sql...
+Applying migration 20261225130000_payments.sql...
+Applying migration 20261225140000_worker.sql...
+Applying migration 20261225150000_app.sql...
+Applying migration 20261225160000_review.sql...
+Applying migration 20261226090000_notification_lease.sql...
+Seeding data from supabase/seed.sql...
+Finished supabase db reset on branch main.
+```
+
+Clean this time — the intermittent `Error status 502` noted in the Phase 3 environment
+note did not occur.
+
+### Static checks and the full suite
+
+```
+$ npm run lint       (clean)
+$ npm run typecheck  (clean)
+
+$ npm test
+
+ RUN  v5.1.2 /home/abdu/Documents/queuehold
+
+ ✓ tests/stripe/worker.test.ts    (17 tests) 890ms
+ ✓ tests/stripe/webhook.test.ts   (22 tests) 793ms
+ ✓ tests/db/lifecycle.test.ts     (21 tests) 666ms
+ ✓ tests/db/deadline.test.ts      (15 tests) 649ms
+ ✓ tests/db/allocation.test.ts    (11 tests) 572ms
+ ✓ tests/db/invariants.test.ts    (21 tests) 509ms
+ ✓ tests/stripe/recovery.test.ts  (13 tests) 436ms
+ ✓ tests/stripe/payments.test.ts  (14 tests) 478ms
+ ✓ tests/unit/http.test.ts         (6 tests)  39ms
+
+ Test Files  9 passed (9)
+      Tests  140 passed (140)
+   Duration  6.31s
+```
+
+**140 passed · 0 failed · 0 skipped.** (133 before this pass, +1 notification-lease
+regression test, +6 covering the rate-limit key.)
+
+```
+$ npm run build
+dist/assets/index-DcYpwxmx.js   479.46 kB │ gzip: 137.71 kB
+
+$ grep -rEo 'sk_test_[A-Za-z0-9]{16,}|sb_secret_[...]|whsec_[...]|service_role' dist/assets/*.js
+(no matches)
+```
+
+### Browser suite, including the real-Stripe journey
+
+```
+$ npx playwright test
+  20 passed
+   3 skipped   ([real-stripe], gated on E2E_REAL_STRIPE)
+
+$ E2E_REAL_STRIPE=1 npx playwright test
+  23 passed
+```
+
+### Real Stripe reconciliation, re-run end to end
+
+`stripe listen` pinned to the same account as the secret key
+(`--api-key "$STRIPE_SECRET_KEY"`, the AI-13 lesson), forwarding to the local webhook
+endpoint; then `node scripts/verify-stripe.mjs`:
+
+```
+1. PaymentIntent creation (real)
+armed: armed, armed, armed
+
+2. Authorisation -> manual capture -> reconciliation
+after authorisation : stripe status = requires_capture | amount_capturable = 18900
+our /pay endpoint   : sold already_sold
+after capture       : stripe status = succeeded | amount_received = 18900
+stripe charge       : id = ch_3UqoRH0geezrkSdJ1Ue4qzqt | captured = true | amount_captured = 18900 usd
+supabase            : reservation = SOLD | payment = succeeded | captured = 18900 | jacket = SOLD
+RECONCILES          : YES
+
+3. Deadline passes, then the card is authorised -> hold voided, no money taken
+deadline            : moved into the past before any authorisation
+authorised anyway   : stripe status = requires_capture | real hold on the card = 18900
+after the webhook   : reservation = HELD (capture must have been refused)
+worker              : {"claimed":1,"expired":1,"sold":0,"pending":0,"quarantined":0} reallocated = 1
+after cancellation  : stripe status = canceled | amount_received = 0
+stripe charge       : captured = false | amount_captured = 0
+supabase            : reservation = EXPIRED | payment = canceled | jacket = HELD
+NO MONEY TAKEN      : YES
+```
+
+`our /pay endpoint : sold already_sold` is worth reading carefully: the real
+`amount_capturable_updated` webhook reached us before the browser's own `/pay` call and
+captured first. Both paths ran, one capture happened, and the second returned the
+idempotent `already_sold`. That is the backup path doing exactly its job, observed against
+real Stripe rather than argued for.
+
+`jacket = HELD` in step 3 is also correct, and is the stronger result: the jacket was
+released by `finalize_cancellation` and the worker immediately reallocated it to waitlist
+position 4 in the same pass, so by the time the script reads the unit it is held by
+somebody else's live reservation.
+
+### The two defects this pass found
+
+**REV-7 — `claim_pending_notifications` leased nothing.** Reproduced directly against the
+running database, before the fix, on two separate connections:
+
+```
+pending notifications                    : 6
+claim 1 (connection A)                   : 6
+claim 2 (connection B, immediately after): 6     ← the same six, handed out twice
+```
+
+After the fix:
+
+```
+pending notifications                    : 1
+claim 1 (connection A)                   : 1
+claim 2 (connection B, immediately after): 0
+```
+
+The regression test was run against the pre-fix function and seen to fail:
+
+```
+ FAIL  tests/stripe/worker.test.ts > leases a claimed notification so a second
+       deliverer cannot send it again
+ AssertionError: expected [ { id: … }, { id: … }, { id: … } ] to deeply equal []
+```
+
+**REV-8 — the rate-limit key named a proxy, not a caller.** No reproduction against a live
+edge was possible here, so this is argued from the header contract and pinned by unit
+tests rather than claimed as an observed outage. `tests/unit/http.test.ts` asserts the
+property REV-1 fixed (a forged `X-Forwarded-For` prefix cannot mint a new bucket) and the
+property REV-8 adds (two clients behind one proxy get different buckets). Six tests, all
+passing; the third fails against the pre-fix `callerKey`.
+
+### Documentation corrected against the code
+
+Each of these was checked against the running database or the committed migration, not
+against memory:
+
+| | claim as written | what is actually true |
+|---|---|---|
+| ARCHITECTURE | "the frontend is not written, real Stripe verification has not been run" | both done in Phases 4–5; the status header had never been updated |
+| ARCHITECTURE | "the only function an anonymous caller may execute is `get_reservation_by_token`" | `anon` can execute **nothing** — verified with `has_function_privilege` over all 29 functions |
+| ARCHITECTURE | cron body shown as `extensions.http_post` | the committed migration uses `net.http_post`; the doc was quoting the exact form AI-8 records as broken |
+| TEST-RESULTS | "exactly two functions executable by `anon`" | zero, which is what `invariants.test.ts` now asserts |
+| README | "129 integration tests", "17 browser tests" | 140 and 20 (+3 gated) |
+
+---
+
 ## Not yet run
 
 Still **not** claimed to pass anywhere:
@@ -603,6 +767,12 @@ Still **not** claimed to pass anywhere:
   real 24 hours was not done.
 - **Load or soak testing.** Concurrency is proven correct, not fast. No throughput figure
   is claimed.
+- **Rate limiting behind a real edge.** `callerKey` is unit tested against constructed
+  headers (`tests/unit/http.test.ts`), and REV-1's bypass was reproduced by hand against
+  the local function. What has *not* been observed is the header set a deployed Supabase
+  edge actually presents, so the preference for `cf-connecting-ip` over the last
+  `X-Forwarded-For` hop (REV-8) rests on the documented behaviour of that header, not on a
+  measurement taken here.
 
 ## Observed, not a defect, worth knowing
 

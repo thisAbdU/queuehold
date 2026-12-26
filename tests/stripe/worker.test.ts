@@ -110,6 +110,30 @@ describe('[simulated] expiration and recovery worker', () => {
       )
       expect(delivery.every((d) => d.delivery === 'simulated')).toBe(true)
     })
+
+    it('leases a claimed notification so a second deliverer cannot send it again', async () => {
+      // Two deliverers genuinely exist: the cron worker every minute, and admin-restock
+      // inline after arming. A notification carries the plaintext purchase link, so
+      // handing the same row to both would email a bearer credential twice.
+      // Separate connections, because a claim that only holds inside one transaction
+      // proves nothing -- the lock is gone the moment the function returns.
+      const second = await connect()
+      try {
+        const first = await rows<{ id: string }>(
+          client,
+          'select id from public.claim_pending_notifications(50)',
+        )
+        expect(first.length).toBeGreaterThan(0)
+
+        const behind = await rows<{ id: string }>(
+          second,
+          'select id from public.claim_pending_notifications(50)',
+        )
+        expect(behind).toEqual([])
+      } finally {
+        await second.end()
+      }
+    })
   })
 
   describe('the race, demonstrated end to end', () => {

@@ -1,8 +1,10 @@
 # QueueHold architecture
 
-> Status: Phases 1–3 (database, allocation, Stripe integration, webhooks, expiration and
-> recovery worker) complete and executed. The frontend is not written. Real Stripe test-mode
-> verification has not been run. Nothing here describes behaviour that has not been executed.
+> Status: complete and executed — database and allocation, Stripe integration, webhooks,
+> the expiration and recovery worker, the browser application, and verification against
+> Stripe test mode with real signed webhooks and a real card hold. Nothing here describes
+> behaviour that has not been executed; what has *not* been run is listed explicitly under
+> *Not yet run* in [TEST-RESULTS.md](TEST-RESULTS.md).
 
 ## The problem
 
@@ -187,8 +189,13 @@ Ambiguity never releases inventory:
 
 ## Security model
 
-- RLS is enabled on every table and `anon` holds **zero** table grants. The only function an
-  anonymous caller may execute is `get_reservation_by_token`.
+- RLS is enabled on every table and `anon` holds **zero** table grants and **zero**
+  executable functions. An anonymous visitor cannot reach PostgREST at all; the public
+  purchase page talks only to the rate-limited `checkout` Edge Function, which runs as
+  `service_role` and resolves the token through `get_reservation_by_token` on its behalf.
+  (Earlier phases granted `anon` execute on that one function. Nothing used it — the page
+  always went through the Edge Function — so the grant was removed rather than left as an
+  unused opening. `tests/db/invariants.test.ts` asserts the count is zero.)
 - Administrators get `SELECT` only, gated on `public.is_admin()`. Every write goes through
   `service_role` in an Edge Function.
 - All privileged functions are `SECURITY DEFINER` with `search_path = ''` and fully
@@ -282,10 +289,13 @@ notification delivery is broken.
 
 Two mechanisms, deliberately layered:
 
-1. **Leases.** `claim_recovery_tasks` and `claim_stuck_events` select
-   `FOR UPDATE SKIP LOCKED` inside an `UPDATE` that pushes `next_attempt_at` 60 seconds
-   out. A second worker running in the same instant sees a different set, and a worker that
-   dies does not block its work forever.
+1. **Leases.** `claim_recovery_tasks`, `claim_stuck_events` and
+   `claim_pending_notifications` select `FOR UPDATE SKIP LOCKED` inside an `UPDATE` that
+   pushes `next_attempt_at` 60 seconds out. A second worker running in the same instant
+   sees a different set, and a worker that dies does not block its work forever.
+   The lease, not the row lock, is what makes this safe: the lock is gone the moment the
+   claiming function's own transaction commits, which is long before the external call it
+   authorises has finished.
 2. **Atomic claims.** Every transition still goes through `claim_payment_capture` /
    `claim_reservation_expiry`, which take the reservation row lock. Two workers racing is
    wasteful, never wrong.
@@ -301,13 +311,17 @@ Supabase Vault by name, so nothing secret is in git:
 
 ```sql
 select cron.schedule('queuehold-worker', '* * * * *', $$
-  select extensions.http_post(
+  select net.http_post(
     url := (select decrypted_secret from vault.decrypted_secrets where name = 'queuehold_worker_url'),
     headers := jsonb_build_object('Content-Type','application/json',
       'x-worker-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'queuehold_worker_secret')),
     body := '{}'::jsonb, timeout_milliseconds := 20000);
 $$);
 ```
+
+`net.http_post`, not `extensions.http_post`: pg_net installs into its own `net` schema
+whatever the `with schema` clause says. The wrong one fails silently every minute — see
+AI-8 in [AI-REVIEW.md](AI-REVIEW.md).
 
 Populate once per environment:
 
@@ -331,7 +345,3 @@ Enforcement additionally happens on the request path: `get_reservation_by_token`
 `effective_state = 'EXPIRED'` on read when the deadline has passed regardless of stored
 state, and `pay` closes a lapsed reservation inline when it finds one.
 
-## Not yet implemented
-
-The frontend (Phase 4). Real Stripe test-mode verification (Phase 5) has not been run — no
-call has been made to `api.stripe.com` by anything in this repository.

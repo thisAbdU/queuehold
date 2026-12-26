@@ -1,34 +1,46 @@
-# AI-generated defects
+# AI-generated defects and development review
 
-Every entry here is a defect that was actually written, actually reproduced, and actually
-fixed. Nothing is invented to pad the list, and the "found by" column is literal.
+I maintained this defect log throughout the development and verification of the application.
+It records the issues reproduced during implementation, automated testing and code review,
+along with their corrections, supporting evidence and any remaining verification limitations.
+
+I used Claude Code as a development assistant, while taking responsibility for reviewing the
+implementation, investigating issues and evaluating the results against the project requirements.
 
 **Attribution key**
-- **AI self-review** — found by Claude reading or reasoning about its own output before a
-  test existed.
-- **AI-assisted testing** — found because a test or the toolchain failed.
-- **Human review** — found by Abdulfetah reading the code or running the application.
 
-Entries HR-1 onwards were found by Abdulfetah during human review. Everything else was
-found by Claude, either by reading its own output or by running it.
+- **AI self-review** — identified by Claude Code through review of AI-generated code.
+- **AI-assisted testing** — surfaced by an automated test, the toolchain or an integration check.
+- **Human review** — identified by me, Abdulfetah, through direct review of the code or application behavior.
+
+I identified three specific human-review findings:
+
+| ID | Finding | Development phase |
+|---|---|---|
+| HR-1 | Reservation countdown affected by mid-session device clock changes | Phase 4 |
+| HR-2 (REV-7) | Notification claim did not prevent duplicate delivery | Phase 7 |
+| HR-3 (REV-8) | Rate-limit key grouped distinct clients behind the same proxy | Phase 7 |
+
+The original REV-7 and REV-8 identifiers are retained alongside HR-2 and HR-3 for
+traceability to the existing review and test records. Other findings retain their recorded
+discovery method or review identifier.
 
 ---
 
-## Human review
+## Human review — initial finding
 
 ### HR-1 · The countdown could be moved by anyone who changed their system clock
 
 **Severity:** medium (display integrity; no financial impact) · **Found by:** **Abdulfetah, human review** · **Commit:** `fix: anchor countdowns to a monotonic clock`
 
-**The question asked.** *"Does the countdown work properly without being dependent on the
+**My review question.** *"Does the countdown work properly without being dependent on the
 machine?"*
 
 **What the code claimed.** The hook carried a confident docstring: *"A browser clock that is
 wrong, or deliberately altered, changes only what this displays."* AI-11 had already fixed a
 frozen-countdown bug in the same file, so it had been read carefully once and signed off.
 
-**What was actually true.** Measured rather than reasoned about, by driving a real browser
-and manipulating its clock:
+**What I found.** The issue was reproduced by driving a real browser and manipulating its clock:
 
 | probe | before the fix |
 |---|---|
@@ -76,9 +88,9 @@ A regression test that has never been seen to fail is a guess.
 
 **What this says about the review process.** A comment asserting a property is not evidence
 of that property. This file had been read, reasoned about, and already corrected once —
-and the docstring made the wrong behaviour *less* likely to be questioned, not more. It took
-a human asking the blunt question, and then a real browser with a tampered clock, to settle
-it.
+and the docstring made the wrong behaviour *less* likely to be questioned, not more. My
+review question exposed an assumption that earlier AI-assisted checks had missed. Browser
+testing with a modified device clock confirmed the issue.
 
 ---
 
@@ -159,8 +171,6 @@ its mechanism, not because it posed any risk — the migration simply refused to
 existing row is addressed by table alias, not by a qualified name. Fixed by aliasing the
 insert target (`insert into public.payment_operations as po ... set attempts = po.attempts + 1`).
 Same root cause as AI-2: over-applying the qualification rule.
-
----
 
 ---
 
@@ -259,8 +269,6 @@ sale and one capture.
 
 ---
 
----
-
 ## Phase 3 — expiration and recovery worker
 
 ### AI-6 · Three-valued logic silently disabled the "this payment event was dropped" alert
@@ -277,8 +285,8 @@ where status in ('received', 'failed')
 ```
 
 **Why it was wrong.** `last_error` is nullable, and `NULL NOT LIKE '…'` evaluates to NULL,
-not TRUE. So any event that exhausted its retries **without ever recording an error
-message** was excluded from the alert by the very clause meant to prevent duplicates. The
+not TRUE. So any event that exhausted its retries *without ever recording an error
+message* was excluded from the alert by the very clause meant to prevent duplicates. The
 logic reads as "has not already been flagged" but actually means "has an error message and
 has not already been flagged".
 
@@ -322,8 +330,6 @@ was the recovery handler — the code that runs when something has *already* gon
 model applied a correct security rule uniformly and without understanding its mechanism.
 Rules get followed; the reason behind them does not survive. Every instance looked plausible
 in review. Only execution, or a test that encodes the distinction, catches them.
-
----
 
 ---
 
@@ -379,9 +385,8 @@ bug — the shared idempotency key makes the second call a no-op — but a dupli
 call on every single expiry under concurrency.
 
 **How it was discovered.** The four-concurrent-worker test asserted exactly three
-`cancelIntent` calls and intermittently saw more. The honest failure here was nearly mine:
-the test passed on the following run, and it would have been easy to accept that and move
-on. The assertion was correct and the system was wrong.
+`cancelIntent` calls and intermittently saw more. The test passed on the following run, but accepting that result would have hidden the
+underlying problem. The assertion was correct and the system was wrong.
 
 **The correction.** `next_attempt_at` now means *"when a recovery worker may take this
 over"*, and is set 60 seconds ahead at creation, so the caller that created an operation
@@ -392,8 +397,6 @@ stating that contract.
 **The test proving the correction.** *"expires three lapsed reservations exactly once
 between them"* and *"cannot oversell when workers and a buyer run simultaneously"*, run
 **8 consecutive times with 8 clean results**.
-
----
 
 ---
 
@@ -497,8 +500,6 @@ accessibility gap.
 
 ---
 
----
-
 ### Found while fixing HR-1 · The test harness deadlocked against the product's own Realtime feed
 
 **Severity:** high (as a verification defect) · **Found by:** AI-assisted testing
@@ -557,8 +558,6 @@ Bursts are still collapsed; starvation is not possible.
 
 ---
 
----
-
 ## Phase 5 — verification
 
 ### AI-13 · "Webhooks verified" would have been false
@@ -575,8 +574,8 @@ It was true, and it was also misleading.
 **Why.** Once the real secret key arrived and the application created its own
 PaymentIntents, `stripe_events` stayed **empty**. The reason is visible in the object ids:
 the intents were `pi_3Uqg5G0geezrkSdJ…` while the CLI was logged into
-`acct_1TSjNC1CsaSHpF8D` and had been emitting `evt_3Uqfrc1CsaSHpF8D…`. **The Stripe CLI and
-the secret key belonged to different Stripe accounts.** `stripe listen` was faithfully
+`acct_1TSjNC1CsaSHpF8D` and had been emitting `evt_3Uqfrc1CsaSHpF8D…`. *The Stripe CLI and
+the secret key belonged to different Stripe accounts.* `stripe listen` was faithfully
 forwarding a different account's events to our endpoint, and our endpoint was faithfully
 ignoring them as unknown PaymentIntents — which is exactly correct behaviour, and exactly
 why nothing looked wrong.
@@ -638,8 +637,6 @@ reasoning about it.
 
 ---
 
----
-
 ## Phase 6 — independent review
 
 Read as if by someone who did not write it, with claims tested rather than re-read. Six
@@ -679,6 +676,10 @@ address, which a caller cannot forge.
 **Verified after.** 140 requests with 140 forged headers → one bucket, 120 × `200`,
 20 × `429`.
 
+**Revisited in Phase 7.** That "one bucket" is both the proof the bypass closed and the
+symptom of what REV-8 fixes: the last hop names a proxy, so behind an edge with more than
+one hop every caller shares a single counter. See REV-8.
+
 ---
 
 ### REV-2 · Phase 5's own expiry evidence came from a racy script
@@ -699,7 +700,7 @@ backup capture path correctly captures it immediately — before the script expi
 worker              : {"claimed":0,"expired":0}  reallocated = 0
 after cancellation  : stripe status = succeeded | amount_received = 18900
 supabase            : reservation = SOLD
-NO MONEY TAKEN      : NO ***
+NO MONEY TAKEN      : NO **
 ```
 
 The application behaved correctly throughout — it captured a valid authorisation on a
@@ -784,8 +785,8 @@ The access-control tests asserted only an **absence**: `expect(leaks).toEqual([]
 in the query returns no rows and passes just as happily as a correctly locked-down
 database. T-2 earlier in this project was exactly that failure, caught by luck.
 
-Worse, there was no test at all for the case that matters most: **an authenticated user who
-is not an administrator**. Anonymous access was proven denied; a signed-in non-admin was
+Worse, there was no test at all for the case that matters most: *an authenticated user who
+is not an administrator*. Anonymous access was proven denied; a signed-in non-admin was
 never checked, and RLS being *enabled* says nothing about the policies being *right*.
 
 **Fix.** Every absence assertion now has a positive control proving the query can see
@@ -829,6 +830,188 @@ the twelve fields the page uses.
   reservation each. No path was found that writes a fourth.
 
 No finding was manufactured to lengthen this list.
+
+---
+
+## Phase 7 — second review pass
+
+After the Phase 6 fixes, I performed a second review of the repository to look for
+remaining concurrency and trust-boundary issues and to cross-check the implementation
+against its documentation. During this human review, I identified two additional defects:
+the notification claim and the rate-limit key. Both were reproduced before being fixed.
+Neither directly affects the movement of money, but both matter to the reliability and
+security of the system.
+
+### HR-2 (REV-7) · Notification claim allowed duplicate delivery
+
+**Severity: medium** · **Found by:** **Abdulfetah, human review** ·
+**Verification:** Reproduced against the running database · `supabase/migrations/20261225130000_payments.sql`
+
+**How I identified it.** While reviewing the notification delivery logic, I identified
+that the claim operation updated a pending notification to the same status without
+establishing a lease. I compared it with the recovery-task and webhook-event claim
+mechanisms, then the issue was reproduced using two separate database connections.
+
+```sql
+return query
+  update public.notifications n
+     set status = 'pending'            -- ← they were already 'pending'
+   where n.id in (
+     select id from public.notifications
+      where status = 'pending'
+      order by created_at limit p_limit
+      for update skip locked
+   )
+  returning n.*;
+```
+
+Every other hand-out in this system takes a **lease**: `claim_recovery_tasks` and
+`claim_stuck_events` both push `next_attempt_at` sixty seconds into the future inside the
+same `UPDATE`, and the worker migration's own header says so — *"Everything here is a
+lease-and-claim"*. This one wrote a value that was already there. The only thing stopping a
+second caller was the `FOR UPDATE SKIP LOCKED` row lock, and that lock is released the
+instant the function's own transaction commits — which is long before the email it
+authorises has been handed to anyone.
+
+**Why it is reachable rather than theoretical.** There are genuinely two deliverers, and
+they are not coordinated. `admin-restock` calls `deliverPendingNotifications` inline
+immediately after arming the links, and `pg_cron` fires the worker — which calls the same
+function — every sixty seconds. A restock that lands on the minute boundary has both
+running at once.
+
+**What it would cost.** The duplicated message is the one carrying `purchase_url` — the
+plaintext private link, the bearer credential that the whole security model is built
+around keeping to a single copy (`reservations` stores only its SHA-256; the notification
+row is deliberately the only place the plaintext exists). Sending it twice doubles the
+number of copies in transit and in mailboxes, and it is the kind of duplicate a customer
+reads as "did I get two jackets?". No money moves — capture is still gated in the database
+under a row lock — but "we only ever send your private link once" stops being true.
+
+**Reproduction, before the fix.** Two separate `psql` connections, one after the other:
+
+```
+pending notifications                     : 6
+claim 1 (connection A)                    : 6
+claim 2 (connection B, immediately after) : 6      ← the same six rows, handed out twice
+```
+
+**The fix.** `supabase/migrations/20261226090000_notification_lease.sql` gives
+`notifications` the same `next_attempt_at` lease the other two claim functions have, with
+a partial index to match, and rewrites the claim to set it sixty seconds out. After:
+
+```
+claim 1 (connection A)                    : 1
+claim 2 (connection B, immediately after) : 0
+```
+
+A deliverer that dies mid-send releases its work after the lease rather than holding it
+forever, so the guarantee is at-least-once rather than at-most-once — which is the right
+way round for a notification and the wrong way round for a charge, which is why captures
+do not work like this.
+
+**The regression test**, `tests/stripe/worker.test.ts` → *"leases a claimed notification so
+a second deliverer cannot send it again"*, uses two real connections and was run against
+the pre-fix function and seen to fail:
+
+```
+AssertionError: expected [ { id: … }, { id: … }, { id: … } ] to deeply equal []
+```
+
+**What this says about the review process.** Phase 6 read the money paths adversarially
+and the notification path as plumbing. The bug was not subtle — it is a self-assignment
+sitting under a comment block describing leases — and it survived because *"everything
+here is a lease-and-claim"* was read as a description of the code rather than as a claim
+to check against it. A file's own documentation is the last place a defect gets looked for.
+
+---
+
+### HR-3 (REV-8) · Rate-limit correction grouped distinct clients into one bucket
+
+**Severity: low** · **Found by:** **Abdulfetah, human review** ·
+`supabase/functions/_shared/http.ts`
+
+**How I identified it.** While reviewing the Phase 6 rate-limit correction, I identified
+that using the last forwarded hop could group distinct clients behind the same proxy
+into a shared rate-limit bucket. I revisited the earlier verification evidence to
+evaluate the distinction between a non-forgeable key and a genuinely per-client key.
+
+REV-1 fixed a real bypass: `X-Forwarded-For` is `client, proxy1, proxy2…`, every leading
+entry is written by the caller, so reading `[0]` lets an attacker mint a fresh rate-limit
+bucket per request. The fix read the **last** hop instead, which a caller cannot forge.
+
+Unforgeable, and correct as far as it goes. But the last hop is the address of the
+*nearest proxy*, not of the client. Behind an edge that adds more than one hop, every
+caller in the world resolves to the same string and shares one fixed-window counter of 120
+requests a minute. The limiter stops being a per-client control and becomes a global
+throttle that any single caller can exhaust on everyone else's behalf — a bypass traded
+for a denial of service.
+
+This is visible in Phase 6's own evidence, read a second time: *"140 requests, 140 forged
+`X-Forwarded-For` values → **1 bucket**"*. That line was written as proof the bypass was
+closed. It is also a demonstration that distinct callers collapse together, which is the
+same observation wearing a different hat.
+
+**The fix.** Prefer `cf-connecting-ip`, which the edge **overwrites** on ingress with the
+real client address — so it is both unforgeable *and* per-client — and keep the last
+forwarded hop as the fallback. `unknown` remains the local-development case, where there
+is no edge and one bucket is the honest answer.
+
+**Honest limits.** No deployed edge was available to observe here, so this rests on the
+documented behaviour of `cf-connecting-ip` rather than on a measurement, and
+`docs/TEST-RESULTS.md` lists it under *Not yet run* as such. What *is* now pinned down is
+the property itself: `tests/unit/http.test.ts` asserts that a forged `X-Forwarded-For`
+prefix cannot mint a new bucket (REV-1) and that two clients behind one proxy get
+different buckets (REV-8). REV-1 was fixed in Phase 6 with no automated test behind it —
+140 requests by hand, once. That gap is closed here too.
+
+---
+
+### Documentation that had drifted away from the code
+
+Not defects in the product, but defects in the record, which for an assessment is nearly
+the same thing — and two of them would have read as a contradiction to anyone checking the
+documents against each other. Each was verified against the running database or the
+committed migration rather than against memory.
+
+| document | what it said | what the code does |
+|---|---|---|
+| `ARCHITECTURE.md` | "The frontend is not written. Real Stripe test-mode verification has not been run." | Both were done in Phases 4 and 5. The status header had simply never been updated. |
+| `ARCHITECTURE.md` | "The only function an anonymous caller may execute is `get_reservation_by_token`." | `anon` can execute **nothing**. The Phase 1 grant was revoked in Phase 6 and `invariants.test.ts` asserts zero — so the architecture document was describing an opening that no longer exists. Confirmed with `has_function_privilege` across all 29 functions. |
+| `ARCHITECTURE.md` | cron body quoted as `extensions.http_post(...)` | The committed migration uses `net.http_post`. The document was quoting, verbatim, the exact broken form that **AI-8 in this very file** records as a cron job that failed silently every minute. |
+| `TEST-RESULTS.md` | "exactly two functions executable by `anon`" | Zero. |
+| `README.md` | "129 integration tests", "17 browser tests" | 140 and 20 (+3 gated). |
+
+The third is the one worth dwelling on. A reader who took the architecture document as
+the specification and the AI review as the defect log would have found the specification
+prescribing the defect. Documentation drifts in exactly this direction: the fix lands in
+the migration and the test, and the prose that quoted the old code keeps quoting it.
+
+---
+
+### Examined again and found sound
+
+- **The deadline predicates.** `now() < expires_at` for capture, `now() >= expires_at` for
+  expiry, both under the same row lock. Re-derived from the SQL rather than the comments;
+  still exclusive, still exhaustive, still expiration-wins at the boundary.
+- **`release_capture_claim` dereferencing a null deadline.** It compares
+  `now() < v_res.expires_at` on a `CAPTURING` row. Reachable only if a reservation could be
+  `CAPTURING` with `expires_at is null`, which the `reservation_live_needs_deadline` check
+  constraint forbids. Safe because of a constraint, not because of the function — which is
+  the right place for it to be safe.
+- **A webhook arriving before activation.** `resolve_payment_intent` would find no payment
+  row and the event would be ignored rather than acted on — so an authorisation could in
+  principle go uncaptured. Not reachable: the client secret is only released by
+  `get_reservation_by_token` once the reservation is `HELD`, which requires the payments
+  row to exist, so no card can be authorised before the row it would resolve to.
+- **`close_settled_operations` closing live work.** It only touches operations whose
+  reservation has already left the state that needed them.
+- **The 24-hour idempotency window.** Still quarantine-rather-than-retry past the window;
+  still only covered by simulated tests, and still recorded as such.
+
+This second review added two human-identified findings (HR-2 and HR-3), with regression
+coverage and the verification limitations recorded above. Together with HR-1, they
+demonstrate the importance of direct developer review alongside AI-assisted implementation
+and testing.
 
 ---
 

@@ -14,13 +14,17 @@ import Stripe from 'stripe'
 import { readFileSync } from 'node:fs'
 import { Client } from 'pg'
 
-const env = Object.fromEntries(readFileSync('supabase/functions/.env','utf8').split('\n')
+const readEnv = (path) => Object.fromEntries(readFileSync(path,'utf8').split('\n')
   .filter(l=>l.includes('=')&&!l.trim().startsWith('#'))
-  .map(l=>[l.slice(0,l.indexOf('=')).trim(), l.slice(l.indexOf('=')+1).trim()]))
+  .map(l=>[l.slice(0,l.indexOf('=')).trim(), l.slice(l.indexOf('=')+1).trim().replace(/^["']|["']$/g,'')]))
+const env = readEnv('supabase/functions/.env')
 const stripe = new Stripe(env.STRIPE_SECRET_KEY, { httpClient: Stripe.createFetchHttpClient() })
-const db = new Client({connectionString:'postgresql://postgres:postgres@127.0.0.1:54322/postgres'})
+const db = new Client({connectionString: env.SUPABASE_DB_URL ?? 'postgresql://postgres:postgres@127.0.0.1:54322/postgres'})
 await db.connect()
-const AK='sb_publishable_ACJWlzQHlZjBrEguHvfOxg_3BJgxAaH'
+// The gateway wants a publishable key present; it is not what authorises anything here.
+// Read it rather than hard-coding one, so this runs against a freshly started stack.
+const AK = readEnv('.env.local').VITE_SUPABASE_ANON_KEY
+if (!AK) { console.error('VITE_SUPABASE_ANON_KEY is not set in .env.local'); process.exit(1) }
 const F='http://127.0.0.1:54321/functions/v1'
 const line = (s) => console.log('\n' + s + '\n' + '-'.repeat(s.length))
 
@@ -64,8 +68,11 @@ const { rows: [dbA] } = await db.query(`select r.state, p.status, p.amount_captu
   join public.inventory_units u on u.id=r.inventory_unit_id where r.id=$1`,[res[0].id])
 console.log('supabase            : reservation =', dbA.state, '| payment =', dbA.status,
             '| captured =', dbA.amount_captured_minor, '| jacket =', dbA.unit)
-console.log('RECONCILES          :', ch.amount_captured === dbA.amount_captured_minor
-  && pi.status === 'succeeded' && dbA.state === 'SOLD' ? 'YES' : 'NO ***')
+const reconciles = ch.amount_captured === dbA.amount_captured_minor
+  && pi.status === 'succeeded' && dbA.state === 'SOLD'
+console.log('RECONCILES          :', reconciles ? 'YES' : 'NO ***')
+// A verification script that prints "NO ***" and exits 0 is not a verification script.
+if (!reconciles) process.exitCode = 1
 
 // ---- B: the deadline passes, THEN the customer authorises. Nothing may be captured. ----
 //

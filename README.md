@@ -99,7 +99,7 @@ do not set them yourself, the CLI rejects env names starting with `SUPABASE_`.
 ### 3. Webhook forwarding
 
 ```bash
-stripe listen \
+stripe listen --api-key "$STRIPE_SECRET_KEY" \
   --events payment_intent.amount_capturable_updated,payment_intent.succeeded,payment_intent.payment_failed,payment_intent.canceled,payment_intent.created \
   --forward-to http://127.0.0.1:54321/functions/v1/stripe-webhook
 ```
@@ -107,6 +107,12 @@ stripe listen \
 `--events` is required by Stripe CLI 1.57+; without it the command exits with
 *"must specify events to forward"*. Copy the `whsec_…` it prints into
 `supabase/functions/.env`, then start the functions.
+
+`--api-key` is not optional in practice. The CLI's own logged-in account and the key in
+`supabase/functions/.env` can be different accounts, in which case `stripe listen`
+cheerfully forwards a *different* account's events and nothing you do ever arrives. Pinning
+them together is the only way to know what you are looking at — see AI-13 in
+[docs/AI-REVIEW.md](docs/AI-REVIEW.md).
 
 ### 4. Run
 
@@ -157,10 +163,10 @@ is server-side and admin-only, and the tests assert the 1800-second default.
 npm run verify         # lint + typecheck + integration tests
 npm run lint           # ESLint
 npm run typecheck      # TypeScript, strict
-npm test               # 129 integration tests against real local PostgreSQL
+npm test               # 140 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only
 npm run test:stripe    # payments, webhooks, recovery, worker
-npx playwright test    # 17 browser tests
+npx playwright test    # 20 browser tests (+3 gated on real Stripe)
 ```
 
 Concurrency tests use **separate PostgreSQL connections**, not a mocked database. Deadline
@@ -197,8 +203,13 @@ Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESU
   to create a replacement".
 - Quarantined reservations need manual resolution. There is no admin UI for that yet — the
   `ALERT.*` rows in `audit_logs` are the signal.
-- Rate limiting is a fixed-window counter in PostgreSQL, keyed on `x-forwarded-for`. Fine for
-  this assessment, not a substitute for an edge WAF.
+- Rate limiting is a fixed-window counter in PostgreSQL, keyed on the edge-assigned caller
+  address (`cf-connecting-ip`, falling back to the last `x-forwarded-for` hop — never a
+  forgeable leading one). Fine for this assessment, not a substitute for an edge WAF.
+- Notification delivery is leased, not transactional. A deliverer that dies between handing
+  a message to the provider and recording the outcome will retry after the 60-second lease,
+  so the guarantee is at-least-once; a message that the provider *rejects* is marked
+  `failed` and not retried at all. Neither touches money or inventory.
 - Email delivery is simulated unless `RESEND_API_KEY` is set. The dashboard always says which.
 - Stripe's Payment Element shows Bank and Klarna tabs even though the PaymentIntent is
   card-only. Stripe **rejects** a non-card confirmation server-side (verified), so this is
