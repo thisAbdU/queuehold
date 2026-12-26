@@ -1,15 +1,15 @@
 # Development Time Log
 
 **Developer:** Abdulfetah  
-**Development period:** December 25–26, 2026  
+**Development period:** December 25–27, 2026  
 **Development approach:** AI-assisted full-stack development using Claude Code  
-**Recorded development duration:** 6 hours and 53 minutes
+**Recorded development duration:** 8 hours and 28 minutes
 
 ## Overview
 
 I completed this project using an AI-first development approach, with Claude Code as my development assistant throughout the implementation process.
 
-I structured the development into eight phases, covering research, architecture, database implementation, payment integration, background processing, frontend development, testing, and code review.
+I structured the development into nine phases, covering research, architecture, database implementation, payment integration, background processing, frontend development, testing, code review, and deployment.
 
 Each phase included a review checkpoint to evaluate the implementation against the project requirements before proceeding. Particular attention was given to concurrency, inventory allocation, payment consistency, reservation expiration, webhook idempotency, and application reliability.
 
@@ -117,7 +117,7 @@ I performed end-to-end verification using Stripe's test environment rather than 
 
 This phase covered the customer purchase journey, webhook processing, database consistency, and payment reconciliation.
 
-I also configured the GitHub Actions workflow for automated verification. The workflow was committed but has not yet been verified through an execution on GitHub-hosted runners.
+I also configured the GitHub Actions workflow for automated verification. It was committed in this phase and first executed on GitHub-hosted runners in Phase 8.
 
 ## Phase 6 — Code Review and Reliability Improvements
 
@@ -151,6 +151,37 @@ The final verification included resetting the database and rerunning the verific
 
 ---
 
+## Phase 8 — Deployment
+
+| Activity | Duration | Notes |
+|---|---:|---|
+| Hosted project, migrations and seed | 12 min | Supabase `eu-central-1`; all eight migrations applied to an empty database |
+| Edge Functions, secrets and Stripe webhook endpoint | 15 min | Five functions deployed; a test-mode endpoint registered against the deployed URL |
+| Scheduled worker wiring | 8 min | Vault secrets for the `pg_cron` job, verified firing over `pg_net` |
+| Frontend build and deployment | 14 min | Vercel project, build-time environment, `/r/:token` rewrite |
+| Production verification and reset | 18 min | Restock, authorisation, Stripe-delivered webhook, `SOLD`, demonstration data restored |
+| Deployment security corrections | 7 min | Administrator password rotated off the seeded one; login page copy corrected |
+| Continuous integration repair | 13 min | First real workflow execution, diagnosis, CLI pin, re-run green |
+| Deployment documentation | 8 min | README live-demo section, test evidence, this log |
+| **Total** | **1h 35m** | |
+
+The deployment session ran from 22:26 to 00:46 local time. The table records activity, not
+that window: it excludes an interval spent waiting for an interactive Vercel login, which
+is the same convention used by the phases above.
+
+Two corrections came out of deploying rather than out of building. The seeded administrator
+password is marked in `supabase/seed.sql` as something that must never leave a local
+machine, and the deployment would have published it on a public dashboard, so it was
+rotated. The login page told visitors the database was local and pointed them at that file;
+on a public URL that is both untrue and an invitation, so the copy was corrected.
+
+The workflow in `.github/workflows/ci.yml` had never executed on GitHub's runners before
+this phase. Its first run failed for two environmental reasons — an unpinned CLI that had
+moved past a config key this repository uses, and a rate-limited release lookup — and
+passes on all three jobs once pinned.
+
+---
+
 ## Development Time Summary
 
 | Phase | Duration |
@@ -163,7 +194,8 @@ The final verification included resetting the database and rerunning the verific
 | Phase 5 — Integration testing and verification | 1h 3m |
 | Phase 6 — Code review and reliability improvements | 47 min |
 | Phase 7 — Final review and re-verification | 32 min |
-| **Total recorded development duration** | **6h 53m** |
+| Phase 8 — Deployment | 1h 35m |
+| **Total recorded development duration** | **8h 28m** |
 
 ## Final Verification Summary
 
@@ -173,7 +205,7 @@ The final verification included resetting the database and rerunning the verific
 | Browser tests in the final verification suite | 23 |
 | Real Stripe reconciliation verification | 1 |
 | Comprehensive code review passes | 2 |
-| Development phases | 8 |
+| Development phases | 9 |
 
 ## Development Approach and AI Usage
 
@@ -187,4 +219,4 @@ The project was developed using the requested technology stack of React, TypeScr
 
 The resulting implementation is supported by automated tests, reproducible verification procedures, technical documentation, and real Stripe test-environment evidence.
 
-**Total recorded AI-assisted development duration: 6 hours and 53 minutes.**
+**Total recorded AI-assisted development duration: 8 hours and 28 minutes.**

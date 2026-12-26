@@ -749,6 +749,193 @@ against memory:
 
 ---
 
+## Phase 8 — deployment
+
+Everything above this point ran against a local stack. This phase ran against the deployed
+one, which is the only place some of it *can* run: a Stripe webhook delivered by Stripe to
+a public URL, and `pg_cron` calling an Edge Function over the network.
+
+| | |
+|---|---|
+| Date of execution | 2026-12-26 (UTC) |
+| Frontend | Vercel — <https://queuehold.vercel.app> |
+| Backend | Supabase project `lkqyfczdylnmhzeggvwl`, eu-central-1, PostgreSQL 17.12 |
+| Stripe | test mode, webhook endpoint `we_1Ur20H0geezrkSdJu8crG3Qd` |
+
+### Provisioning
+
+```
+$ supabase projects create queuehold --org-id <org> --region eu-central-1 --db-password <generated>
+Created a new project at https://supabase.com/dashboard/project/lkqyfczdylnmhzeggvwl
+{ "id": "lkqyfczdylnmhzeggvwl", "region": "eu-central-1", "status": "ACTIVE_HEALTHY" }
+
+$ supabase db push --include-seed
+Applying migration 20261225120000_schema.sql...
+Applying migration 20261225120100_functions.sql...
+Applying migration 20261225120200_rls.sql...
+Applying migration 20261225130000_payments.sql...
+Applying migration 20261225140000_worker.sql...
+Applying migration 20261225150000_app.sql...
+Applying migration 20261225160000_review.sql...
+Applying migration 20261226090000_notification_lease.sql...
+Seeding data from supabase/seed.sql...
+Finished supabase db push.
+
+$ supabase functions deploy
+Deployed Functions on project lkqyfczdylnmhzeggvwl: admin-restock, checkout, pay, stripe-webhook, worker
+```
+
+All eight migrations applied to an empty hosted database in order, with no manual
+intervention — the same files that build the local one.
+
+### Secrets are server-side only
+
+```
+$ supabase secrets list
+ NAME                      | DIGEST
+ STRIPE_SECRET_KEY         | 33558af8…
+ STRIPE_WEBHOOK_SECRET     | 1bfff25d…
+ WORKER_SECRET             | (set)
+ SUPABASE_SERVICE_ROLE_KEY | (injected by the runtime)
+```
+
+The deployed `WORKER_SECRET` is freshly generated, not the local one. The browser bundle
+carries only `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` and a `pk_test_` key; the
+bundle-secret scan in CI runs on every push.
+
+### The deployed frontend boots
+
+```
+$ node -e "<playwright: load https://queuehold.vercel.app, collect pageerror>"
+title: QueueHold
+body text: QueueHold | Inventory reservations · administrator access | EMAIL | PASSWORD | Sign in | …
+page errors: none
+```
+
+```
+$ curl -s -o /dev/null -w "%{http_code}" https://queuehold.vercel.app/r/abc123
+200
+```
+
+The `/r/:token` rewrite resolves, so a private purchase link opens on a static host.
+
+### Authentication and the public endpoint
+
+```
+$ curl "$URL/auth/v1/token?grant_type=password" -d '{"email":"admin@queuehold.test",…}'
+signed in: True
+
+$ curl "$URL/functions/v1/checkout?token=nope"
+{"error":"invalid_token"}            status=400
+```
+
+A bad token is refused by the function, not by a JWT gateway — the public purchase page
+reaches the `SECURITY DEFINER` RPC exactly as designed.
+
+### A reservation, created in production
+
+```
+$ curl -X POST "$URL/functions/v1/admin-restock" -d '{"product_id":"…0001","quantity":1}'
+{ "restocked": 1, "allocated": 1,
+  "armed": [{ "reservation_id": "a2a5fa84-…", "status": "armed" }],
+  "notifications": { "simulated": 1, "sent": 0, "failed": 0 } }
+```
+
+```sql
+reservation | HELD | 00:29:47.354061 remaining
+payment     | requires_payment_method | pi_3Ur2El0geezrkSdJ1tF4KRlj | 18900 | usd
+purchase_url| https://queuehold.vercel.app/r/8fe6c33f…
+```
+
+The deadline is **29:47 away in production**, which is the 1800-second default arriving
+from the database rather than from any deployment setting.
+
+```
+$ curl https://api.stripe.com/v1/payment_intents/pi_3Ur2El0geezrkSdJ1tF4KRlj
+{'id': 'pi_3Ur2El0geezrkSdJ1tF4KRlj', 'amount': 18900, 'currency': 'usd',
+ 'capture_method': 'manual', 'status': 'requires_payment_method', 'livemode': False}
+```
+
+Amount and currency match `products`; capture is manual; `livemode` is false.
+
+### Real Stripe webhook, delivered by Stripe to a public endpoint — **VERIFIED**
+
+Until this phase every webhook test went through `stripe listen`, a local forwarder. This
+is Stripe calling the deployed function itself.
+
+```
+$ curl -X POST https://api.stripe.com/v1/payment_intents/pi_3Ur2El0geezrkSdJ1tF4KRlj/confirm \
+    -d payment_method=pm_card_visa
+{'id': 'pi_3Ur2El0geezrkSdJ1tF4KRlj', 'status': 'requires_capture',
+ 'amount': 18900, 'amount_capturable': 18900, 'capture_method': 'manual'}
+```
+
+```sql
+-- seconds later, no further action taken
+event       | payment_intent.succeeded                  | 2026-12-26 21:11:59+00
+event       | payment_intent.amount_capturable_updated  | 2026-12-26 21:11:56+00
+event       | payment_intent.created                    | 2026-12-26 21:10:48+00
+reservation | SOLD
+payment     | succeeded
+```
+
+Authorisation arrived, the signature verified against the raw body under Deno's WebCrypto,
+the capture claim succeeded inside the deadline, and the reservation reached `SOLD` — the
+whole money path, in production, driven by Stripe rather than by a test harness.
+
+### The scheduled worker runs in production
+
+```sql
+$ select status, count(*), max(end_time) from cron.job_run_details group by status;
+succeeded | 24 | 2026-12-26 21:20:00+00
+failed    |  4 | 2026-12-26 20:56:00+00
+
+$ select status_code, left(content,60), created from net._http_response order by created desc limit 3;
+200 | {"expirations":{"claimed":0,"expired":0,"sold":0,"pending":0 | 21:20:00
+200 | {"expirations":{"claimed":0,"expired":0,"sold":0,"pending":0 | 21:19:00
+200 | {"expirations":{"claimed":0,"expired":0,"sold":0,"pending":0 | 21:18:00
+```
+
+`pg_cron` fires every minute and `pg_net` reaches the Edge Function. The four failures are
+honest and sequential: they are the runs *before* the Vault secrets existed, when the job
+had no URL to call. None after.
+
+### Demonstration data restored
+
+```
+products=1 customers=50 waitlist=50 units=0 reservations=0 admin=1
+```
+
+The smoke test's rows were deleted and `supabase/seed.sql` replayed, so the deployed demo
+opens on the intended scenario. Sign-in was re-verified afterwards.
+
+### Continuous integration — first real execution
+
+`.github/workflows/ci.yml` had never run on GitHub's runners. Its first execution
+(`52010737470`) **failed**, for two environmental reasons and no code reason:
+
+```
+Start Supabase: inbucket in supabase/config.toml is no longer supported. Use local_smtp instead.
+Run supabase/setup-cli@v1: Failed to resolve latest Supabase CLI release: rate limit exceeded
+Stop Supabase: supabase: command not found (exit 127)
+```
+
+`version: latest` had moved to a CLI release that rejects a config key valid in the pinned
+2.54.11 this repo is developed against, and resolving `latest` costs an unauthenticated
+GitHub API call that rate-limited. Pinning the version fixed both; teardown now tolerates a
+missing CLI so a failed setup reports one red step instead of two.
+
+```
+$ gh run view 52011231940 --json conclusion,jobs
+success
+success   Lint and types
+success   Database, concurrency and payments
+success   Browser
+```
+
+The full suite — 140 integration tests against a real PostgreSQL, 20 browser tests, lint,
+types, and the bundle-secret scan — passes on a clean machine that is not mine.
+
 ## Not yet run
 
 Still **not** claimed to pass anywhere:
@@ -757,9 +944,6 @@ Still **not** claimed to pass anywhere:
   `expires_at` directly. The arithmetic is asserted (`expires_at − activated_at` is exactly
   1800s, verified against the database), and expiry has been exercised against real Stripe
   — but no reservation has been left to run down for half an hour.
-- **The GitHub Actions workflow has never executed.** `.github/workflows/ci.yml` is
-  committed and its steps all pass locally, but nothing has run on GitHub's runners. The
-  first push will be its first real execution.
 - **Real email delivery via Resend.** The adapter is written and the `live` branch is
   unexercised; only `simulated` delivery has run.
 - **Stripe's 24-hour idempotency-key expiry.** The quarantine-rather-than-retry path for
@@ -772,7 +956,12 @@ Still **not** claimed to pass anywhere:
   the local function. What has *not* been observed is the header set a deployed Supabase
   edge actually presents, so the preference for `cf-connecting-ip` over the last
   `X-Forwarded-For` hop (REV-8) rests on the documented behaviour of that header, not on a
-  measurement taken here.
+  measurement taken here. A deployed edge now exists, but no request has been made to it
+  for the purpose of reading back the headers it presents.
+- **A deployed reservation reassigned to the next person in the queue.** Production has
+  demonstrated a reservation *sold*; the expiry-and-reassign half has been proven locally
+  and against real Stripe, but not yet on the deployment, because it costs a real thirty
+  minutes there.
 
 ## Observed, not a defect, worth knowing
 
