@@ -13,6 +13,31 @@ their time runs out, and not when Stripe sends the same message twenty times.
 |---|---|---|
 | ![Live reservation](docs/screenshots/purchase-live.png) | ![Confirmed](docs/screenshots/purchase-confirmed.png) | ![Expired](docs/screenshots/purchase-expired.png) |
 
+## Live demo
+
+<https://queuehold.vercel.app>
+
+| | |
+|---|---|
+| Administrator | `admin@queuehold.test` |
+| Password | `b6G3NsZN3PBGfKuPZo3z2JqT` |
+| Test card | `4242 4242 4242 4242`, any future expiry, any CVC |
+
+Stripe **test mode** — no card is ever charged, and the application refuses a key that is
+not `sk_test_` / `pk_test_`. PostgreSQL and Edge Functions on Supabase in Frankfurt, the
+browser bundle on Vercel, the expiry worker on `pg_cron` every minute.
+
+1. Sign in and **restock 3 jackets**. The first three of fifty customers get reservations;
+   the queue drops to 47.
+2. Open the **demonstration inbox**, reveal a private link, open it in another tab.
+3. Pay with the test card. The dashboard updates live, without a reload.
+4. Restock again and watch the next person in line receive the next jacket.
+
+Two honest caveats. The database is shared, so whatever a previous visitor did is what you
+will find — restocking gives you a clean run whenever you want one. And watching a
+reservation lapse takes the real thirty minutes here: the walkthrough that shortens a
+deadline by hand is a SQL statement, so it needs the local stack below.
+
 ## How it keeps its promises
 
 **It cannot sell a fourth jacket.** There are three `inventory_units` rows. A partial unique
@@ -137,7 +162,7 @@ Or invoke it by hand:
 curl -X POST http://127.0.0.1:54321/functions/v1/worker -H "x-worker-secret: <your WORKER_SECRET>"
 ```
 
-## Demonstration
+## Demonstration (local stack)
 
 1. Sign in at <http://localhost:5173> as `admin@queuehold.test`.
 2. **Restock 3 jackets.** Watch the first three of fifty customers receive reservations and
