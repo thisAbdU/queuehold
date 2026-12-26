@@ -63,8 +63,7 @@ export function LoginPage() {
         </form>
 
         <p className="mt-4 text-[12px] leading-relaxed text-ink-400">
-          Local demonstration database only. Credentials are in <code>supabase/seed.sql</code> and
-          have no meaning outside this machine.
+          Demonstration environment, Stripe test mode. No real card is ever charged.
         </p>
       </div>
     </main>
