@@ -48,6 +48,50 @@ export function requestCapture(
  * after a dropped connection lets the server recognise a retry; a fresh restock gets a
  * fresh id.
  */
+/** The customer passes on a partial offer. Only the server can act on it. */
+export function declineOffer(
+  token: string,
+): Promise<{ outcome: string; detail: string | null; reservation: PublicReservation | null }> {
+  return call('decline', { method: 'POST', body: JSON.stringify({ token }) })
+}
+
+export interface PublicProduct {
+  id: string
+  name: string
+  description: string
+  price_minor: number
+  currency: string
+}
+
+export function fetchJoinProducts(): Promise<{ products: PublicProduct[] }> {
+  return call('join', { method: 'GET' })
+}
+
+export function joinWaitlist(
+  productId: string,
+  email: string,
+  fullName: string,
+  quantity: number,
+): Promise<{ outcome: string; position: number | null; quantity: number }> {
+  return call('join', {
+    method: 'POST',
+    body: JSON.stringify({ product_id: productId, email, full_name: fullName, quantity }),
+  })
+}
+
+/** Refund whole jackets from a paid order. The database bounds the quantity, not this call. */
+export function refundJackets(
+  accessToken: string,
+  reservationId: string,
+  quantity: number,
+): Promise<{ outcome: string; detail: string | null; refund_id: string | null }> {
+  return call('admin-refund', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({ reservation_id: reservationId, quantity }),
+  })
+}
+
 export function restock(
   accessToken: string,
   productId: string,

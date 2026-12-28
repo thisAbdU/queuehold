@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { Alert, Button, Spinner } from '../components/ui'
-import { ApiError, restock } from '../lib/api'
+import { ApiError, refundJackets, restock } from '../lib/api'
 import { money } from '../lib/format'
 import { supabase } from '../lib/supabase'
 import { ActivityPanel, InboxPanel, InventoryPanel, QueuePanel, ReservationsPanel } from './panels'
@@ -26,6 +26,7 @@ export function Dashboard({ session }: { session: Session }) {
   // unresolved so that pressing again after a dropped connection is recognised as a retry
   // of the same intent; cleared once the server has answered.
   const requestId = useRef<string | null>(null)
+  const [refunding, setRefunding] = useState<string | null>(null)
 
   const metrics = metricsOf(data)
   // A courtesy, not the guarantee: the database refuses the restock either way.
@@ -68,6 +69,39 @@ export function Dashboard({ session }: { session: Session }) {
     }
   }
 
+  async function handleRefund(reservationId: string) {
+    setRefunding(reservationId)
+    setNotice(null)
+    setFailure(null)
+    try {
+      // Quantity is bounded by the database, under the reservation row lock. This asks
+      // for one jacket; it cannot ask for more than was bought.
+      const result = await refundJackets(session.access_token, reservationId, 1)
+      if (result.outcome === 'released') {
+        setNotice('Refunded one jacket. It is back in the pool and offered to the queue.')
+      } else if (result.outcome === 'pending' || result.outcome === 'pending_reconciliation') {
+        setNotice('Refund submitted. Nothing is released until the provider confirms it.')
+      } else {
+        setFailure(
+          result.outcome === 'refused'
+            ? `Refund refused: ${result.detail ?? 'not allowed'}.`
+            : `Refund ${result.outcome}${result.detail ? ` (${result.detail})` : ''}.`,
+        )
+      }
+      await refresh()
+    } catch (e) {
+      setFailure(
+        e instanceof ApiError
+          ? `Refund failed: ${e.code} (HTTP ${e.status})`
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      )
+    } finally {
+      setRefunding(null)
+    }
+  }
+
   return (
     <div className="min-h-screen">
       <header className="border-b border-ink-200 bg-white">
@@ -98,11 +132,12 @@ export function Dashboard({ session }: { session: Session }) {
         {notice && <Alert tone="good">{notice}</Alert>}
         {failure && <Alert tone="bad">{failure}</Alert>}
 
-        <dl aria-label="Inventory summary" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <dl aria-label="Inventory summary" className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
           <Metric label="Total jackets" value={metrics.total} />
           <Metric label="Available" value={metrics.available} />
           <Metric label="Reserved" value={metrics.reserved} hint="awaiting payment" />
           <Metric label="Sold" value={metrics.sold} />
+          <Metric label="Refunded" value={metrics.refunded} hint="jackets returned" />
           <Metric label="Reconciling" value={metrics.reconciling} hint="outcome unresolved" />
           <Metric label="Waiting" value={metrics.waiting} hint="customers in queue" />
         </dl>
@@ -129,7 +164,7 @@ export function Dashboard({ session }: { session: Session }) {
           </div>
         ) : (
           <>
-            <ReservationsPanel data={data} />
+            <ReservationsPanel data={data} onRefund={(id) => void handleRefund(id)} refunding={refunding} />
             <div className="grid gap-4 lg:grid-cols-3">
               <InventoryPanel data={data} />
               <div className="lg:col-span-2">

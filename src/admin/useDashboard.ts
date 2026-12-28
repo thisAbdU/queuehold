@@ -7,7 +7,9 @@ import type {
   NotificationRow,
   Payment,
   Product,
+  Refund,
   Reservation,
+  ReservationUnit,
   WaitlistEntry,
 } from '../lib/types'
 
@@ -15,6 +17,9 @@ export interface DashboardData {
   product: Product | null
   units: InventoryUnit[]
   reservations: Reservation[]
+  /** Per-jacket claims, keyed by reservation. Drives purchased / refunded / remaining. */
+  reservationUnits: Map<string, ReservationUnit[]>
+  refunds: Refund[]
   waitlist: WaitlistEntry[]
   customers: Map<string, Customer>
   payments: Map<string, Payment>
@@ -28,6 +33,7 @@ export interface Metrics {
   available: number
   reserved: number
   sold: number
+  refunded: number
   reconciling: number
   waiting: number
 }
@@ -36,6 +42,8 @@ const EMPTY: DashboardData = {
   product: null,
   units: [],
   reservations: [],
+  reservationUnits: new Map(),
+  refunds: [],
   waitlist: [],
   customers: new Map(),
   payments: new Map(),
@@ -49,11 +57,15 @@ const EMPTY: DashboardData = {
  * key in this bundle; if the policies were removed, this component would show nothing.
  */
 async function load(): Promise<DashboardData> {
-  const [products, units, reservations, waitlist, customers, payments, notifications, activity, now] =
-    await Promise.all([
+  const [
+    products, units, reservations, reservationUnits, refunds, waitlist, customers, payments,
+    notifications, activity, now,
+  ] = await Promise.all([
       supabase.from('products').select('*').limit(1),
       supabase.from('inventory_units').select('*').order('serial'),
       supabase.from('reservations').select('*').order('created_at', { ascending: false }),
+      supabase.from('reservation_units').select('*').order('created_at'),
+      supabase.from('refunds').select('*').order('created_at', { ascending: false }),
       supabase.from('waitlist_entries').select('*').order('position'),
       supabase.from('customers').select('id, email, full_name'),
       supabase.from('payments').select('*'),
@@ -63,7 +75,8 @@ async function load(): Promise<DashboardData> {
     ])
 
   const firstError = [
-    products, units, reservations, waitlist, customers, payments, notifications, activity, now,
+    products, units, reservations, reservationUnits, refunds, waitlist, customers, payments,
+    notifications, activity, now,
   ]
     .map((r) => r.error)
     .find(Boolean)
@@ -73,6 +86,13 @@ async function load(): Promise<DashboardData> {
     product: (products.data?.[0] as Product) ?? null,
     units: (units.data ?? []) as InventoryUnit[],
     reservations: (reservations.data ?? []) as Reservation[],
+    reservationUnits: ((reservationUnits.data ?? []) as ReservationUnit[]).reduce((map, unit) => {
+      const list = map.get(unit.reservation_id)
+      if (list) list.push(unit)
+      else map.set(unit.reservation_id, [unit])
+      return map
+    }, new Map<string, ReservationUnit[]>()),
+    refunds: (refunds.data ?? []) as Refund[],
     waitlist: (waitlist.data ?? []) as WaitlistEntry[],
     customers: new Map(((customers.data ?? []) as Customer[]).map((c) => [c.id, c])),
     payments: new Map(((payments.data ?? []) as Payment[]).map((p) => [p.reservation_id, p])),
@@ -92,6 +112,7 @@ export function metricsOf(data: DashboardData): Metrics {
     available: byState('AVAILABLE'),
     reserved: byState('HELD'),
     sold: byState('SOLD'),
+    refunded: data.refunds.filter((r) => r.released).reduce((n, r) => n + r.quantity, 0),
     reconciling: data.reservations.filter((r) =>
       ['CAPTURING', 'CLOSING', 'QUARANTINED'].includes(r.state),
     ).length,
@@ -149,7 +170,10 @@ export function useDashboard() {
     }
 
     const channel = supabase.channel('queuehold-dashboard')
-    for (const table of ['reservations', 'inventory_units', 'waitlist_entries', 'payments', 'audit_logs']) {
+    for (const table of [
+      'reservations', 'reservation_units', 'refunds', 'inventory_units', 'waitlist_entries',
+      'payments', 'audit_logs',
+    ]) {
       channel.on('postgres_changes', { event: '*', schema: 'public', table }, scheduleRefresh)
     }
     void channel.subscribe()

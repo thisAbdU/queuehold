@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import {
+  Button,
   Empty,
   InventoryStatus,
   Panel,
@@ -25,7 +26,26 @@ function Countdown({ expiresAt, serverNow }: { expiresAt: string | null; serverN
   )
 }
 
-export function ReservationsPanel({ data }: { data: DashboardData }) {
+/** Purchased, refunded and still-held, counted from the per-jacket claims. */
+function unitTally(data: DashboardData, reservationId: string) {
+  const units = data.reservationUnits.get(reservationId) ?? []
+  return {
+    held: units.filter((u) => u.state === 'HELD').length,
+    sold: units.filter((u) => u.state === 'SOLD').length,
+    refunded: units.filter((u) => u.state === 'REFUNDED').length,
+    released: units.filter((u) => u.state === 'RELEASED').length,
+  }
+}
+
+export function ReservationsPanel({
+  data,
+  onRefund,
+  refunding,
+}: {
+  data: DashboardData
+  onRefund?: (reservationId: string) => void
+  refunding?: string | null
+}) {
   const live = data.reservations.filter((r) =>
     ['CREATING', 'HELD', 'CAPTURING', 'CLOSING', 'QUARANTINED'].includes(r.state),
   )
@@ -33,7 +53,11 @@ export function ReservationsPanel({ data }: { data: DashboardData }) {
   const [showSettled, setShowSettled] = useState(false)
   const rows = showSettled ? [...live, ...settled] : live
 
-  const serialOf = (unitId: string) => data.units.find((u) => u.id === unitId)?.serial ?? '—'
+  const serialsOf = (reservationId: string) =>
+    (data.reservationUnits.get(reservationId) ?? [])
+      .map((ru) => data.units.find((u) => u.id === ru.inventory_unit_id)?.serial)
+      .filter(Boolean)
+      .join(', ') || '—'
 
   return (
     <Panel
@@ -58,22 +82,27 @@ export function ReservationsPanel({ data }: { data: DashboardData }) {
           <table className="w-full min-w-[720px] border-collapse">
             <thead className="border-b border-ink-200 bg-ink-50">
               <tr>
-                <th className={TH}>Jacket</th>
+                <th className={TH}>Jackets</th>
                 <th className={TH}>Customer</th>
                 <th className={TH}>State</th>
                 <th className={TH}>Payment</th>
+                <th className={`${TH} text-right`}>Qty</th>
                 <th className={`${TH} text-right`}>Amount</th>
                 <th className={`${TH} text-right`}>Time left</th>
+                <th className={`${TH} text-right`}>Refund</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-ink-100">
               {rows.map((reservation) => {
                 const customer = data.customers.get(reservation.customer_id)
                 const payment = data.payments.get(reservation.id)
+                const tally = unitTally(data, reservation.id)
+                const partial = reservation.quantity < reservation.quantity_requested
+                const refundable = reservation.state === 'SOLD' && tally.sold > 0
                 return (
                   <tr key={reservation.id} className="hover:bg-ink-50/60">
                     <td className={`${TD} font-mono text-[12px] text-ink-500`}>
-                      {serialOf(reservation.inventory_unit_id)}
+                      {serialsOf(reservation.id)}
                     </td>
                     <td className={TD}>
                       <div className="font-medium text-ink-800">{customer?.full_name ?? 'Unknown'}</div>
@@ -91,11 +120,41 @@ export function ReservationsPanel({ data }: { data: DashboardData }) {
                       <PaymentStatusBadge status={payment?.status ?? null} />
                     </td>
                     <td className={`${TD} tabular text-right`}>
+                      <span className="font-medium text-ink-800">{reservation.quantity}</span>
+                      <span className="text-ink-400"> of {reservation.quantity_requested}</span>
+                      {partial && (
+                        <div className="text-[11px] font-medium text-amber-700">partial offer</div>
+                      )}
+                      {tally.refunded > 0 && (
+                        <div className="text-[11px] text-ink-400">
+                          {tally.sold} kept · {tally.refunded} refunded
+                        </div>
+                      )}
+                    </td>
+                    <td className={`${TD} tabular text-right`}>
                       {money(reservation.amount_minor, reservation.currency)}
+                      {reservation.quantity > 1 && (
+                        <div className="text-[11px] text-ink-400">
+                          {reservation.quantity} × {money(reservation.unit_amount_minor, reservation.currency)}
+                        </div>
+                      )}
                     </td>
                     <td className={`${TD} text-right`}>
                       {reservation.state === 'HELD' ? (
                         <Countdown expiresAt={reservation.expires_at} serverNow={data.serverNow} />
+                      ) : (
+                        <span className="text-ink-400">—</span>
+                      )}
+                    </td>
+                    <td className={`${TD} text-right`}>
+                      {refundable && onRefund ? (
+                        <Button
+                          variant="secondary"
+                          disabled={refunding === reservation.id}
+                          onClick={() => onRefund(reservation.id)}
+                        >
+                          {refunding === reservation.id ? 'Refunding' : 'Refund 1'}
+                        </Button>
                       ) : (
                         <span className="text-ink-400">—</span>
                       )}
@@ -159,6 +218,12 @@ export function QueuePanel({ data }: { data: DashboardData }) {
               <span className="min-w-0 flex-1 truncate text-[13px] text-ink-800">
                 {customer?.full_name ?? 'Unknown'}
               </span>
+              <span className="tabular shrink-0 text-[12px] text-ink-400">
+                wants {entry.quantity_requested}
+              </span>
+              {entry.passed_round !== null && entry.state === 'WAITING' && (
+                <Status tone="warn">passed</Status>
+              )}
               <WaitlistStatus state={entry.state} />
             </li>
           )

@@ -47,13 +47,45 @@ export interface WaitlistEntry {
   position: number
   state: WaitlistState
   joined_at: string
+  quantity_requested: number
+  /** Set while the customer is excluded from the round their own pass created. */
+  passed_round: number | null
+}
+
+export type ReservationUnitState = 'HELD' | 'SOLD' | 'RELEASED' | 'REFUNDED'
+
+export interface ReservationUnit {
+  id: string
+  reservation_id: string
+  inventory_unit_id: string
+  state: ReservationUnitState
+}
+
+export type RefundStatus = 'pending' | 'succeeded' | 'failed' | 'canceled' | 'needs_review'
+
+export interface Refund {
+  id: string
+  reservation_id: string
+  stripe_refund_id: string | null
+  quantity: number
+  amount_minor: number
+  currency: string
+  status: RefundStatus
+  source: 'admin' | 'stripe'
+  released: boolean
+  needs_review_reason: string | null
+  created_at: string
 }
 
 export interface Reservation {
   id: string
-  inventory_unit_id: string
   customer_id: string
   state: ReservationState
+  /** Jackets offered. Below quantity_requested this is a partial offer. */
+  quantity: number
+  quantity_requested: number
+  unit_amount_minor: number
+  declined_at: string | null
   amount_minor: number
   currency: string
   expires_at: string | null
@@ -105,6 +137,9 @@ export interface PublicReservation {
   effective_state: ReservationState
   product_name: string
   product_blurb: string
+  quantity: number
+  quantity_requested: number
+  unit_amount_minor: number
   amount_minor: number
   currency: string
   expires_at: string | null

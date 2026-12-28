@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Elements } from '@stripe/react-stripe-js'
 import { loadStripe, type Stripe } from '@stripe/stripe-js'
-import { Alert, Panel, Spinner, Status } from '../components/ui'
-import { ApiError, fetchReservation } from '../lib/api'
+import { Alert, Button, Panel, Spinner, Status } from '../components/ui'
+import { ApiError, declineOffer, fetchReservation } from '../lib/api'
 import { stripePublishableKey } from '../lib/env'
 import { duration, money } from '../lib/format'
 import type { PublicReservation } from '../lib/types'
@@ -56,18 +56,76 @@ function Deadline({ remaining }: { remaining: number | null }) {
 }
 
 function Product({ reservation }: { reservation: PublicReservation }) {
+  const { quantity, unit_amount_minor: unit, amount_minor: total, currency } = reservation
   return (
     <div className="border-b border-ink-200 px-4 py-4">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-[15px] font-semibold text-ink-900">{reservation.product_name}</h2>
+          <h2 className="text-[15px] font-semibold text-ink-900">
+            {reservation.product_name}
+            <span className="ml-2 tabular text-[13px] font-medium text-ink-500">× {quantity}</span>
+          </h2>
           <p className="mt-1 text-[13px] leading-relaxed text-ink-500">{reservation.product_blurb}</p>
         </div>
-        <span className="tabular shrink-0 text-[15px] font-semibold text-ink-900">
-          {money(reservation.amount_minor, reservation.currency)}
-        </span>
+        <div className="shrink-0 text-right">
+          <div className="tabular text-[15px] font-semibold text-ink-900">{money(total, currency)}</div>
+          {quantity > 1 && (
+            <div className="tabular mt-0.5 text-[11px] text-ink-400">
+              {quantity} × {money(unit, currency)}
+            </div>
+          )}
+        </div>
       </div>
       <p className="mt-3 text-[12px] text-ink-400">Held for {reservation.customer_name}</p>
+    </div>
+  )
+}
+
+/**
+ * Fewer jackets are free than this customer asked for.
+ *
+ * Accepting is simply paying -- there is no separate accept transition, so nothing here
+ * can race the deadline, a capture, or an expiry. Passing is a real server action and
+ * goes through the same claim-cancel-release path as an expiry.
+ */
+function PartialOffer({
+  reservation,
+  onPass,
+  passing,
+}: {
+  reservation: PublicReservation
+  onPass: () => void
+  passing: boolean
+}) {
+  const [accepted, setAccepted] = useState(false)
+
+  if (accepted) {
+    return (
+      <div className="mb-4 border border-ink-200 bg-ink-50 px-3 py-2 text-[12px] text-ink-600">
+        Taking {reservation.quantity} of the {reservation.quantity_requested} you asked for.
+      </div>
+    )
+  }
+
+  return (
+    <div className="mb-4 border border-amber-200 bg-amber-50 px-4 py-3">
+      <h3 className="text-[13px] font-semibold text-amber-900">
+        We can only offer {reservation.quantity} of {reservation.quantity_requested}
+      </h3>
+      <p className="mt-1 text-[12px] leading-relaxed text-amber-800">
+        Take {reservation.quantity} now for{' '}
+        {money(reservation.amount_minor, reservation.currency)}, or pass and keep your place in
+        the queue. Passing releases these to the next person; we will offer you{' '}
+        {reservation.quantity_requested} again when more arrive.
+      </p>
+      <div className="mt-3 flex gap-2">
+        <Button onClick={() => setAccepted(true)} disabled={passing}>
+          Accept {reservation.quantity}
+        </Button>
+        <Button variant="secondary" onClick={onPass} disabled={passing}>
+          {passing ? <Spinner label="Passing" /> : 'Pass, keep my place'}
+        </Button>
+      </div>
     </div>
   )
 }
@@ -96,6 +154,8 @@ export function CheckoutPage({ token }: { token: string }) {
   const [notFound, setNotFound] = useState(false)
   const [fatal, setFatal] = useState<string | null>(null)
   const [settlement, setSettlement] = useState<{ outcome: string; detail: string | null } | null>(null)
+  const [passing, setPassing] = useState(false)
+  const [passFailure, setPassFailure] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -141,6 +201,27 @@ export function CheckoutPage({ token }: { token: string }) {
   useEffect(() => {
     if (ranOut) void refresh()
   }, [ranOut, refresh])
+
+  async function pass() {
+    setPassing(true)
+    setPassFailure(null)
+    try {
+      const result = await declineOffer(token)
+      if (result.reservation) setReservation(result.reservation)
+      else await refresh()
+      if (result.outcome !== 'declined') {
+        setPassFailure(
+          result.outcome === 'expired'
+            ? 'This reservation ran out before we could pass on it.'
+            : `Could not pass on this offer (${result.outcome}).`,
+        )
+      }
+    } catch (e) {
+      setPassFailure(e instanceof Error ? e.message : String(e))
+    } finally {
+      setPassing(false)
+    }
+  }
 
   const options = useMemo(
     () =>
@@ -204,7 +285,8 @@ export function CheckoutPage({ token }: { token: string }) {
           {state === 'SOLD' && (
             <Outcome tone="good" heading="Payment confirmed">
               <p>
-                Your {reservation.product_name} is yours. We have charged{' '}
+                {reservation.quantity} × {reservation.product_name}{' '}
+                {reservation.quantity === 1 ? 'is' : 'are'} yours. We have charged{' '}
                 {money(reservation.amount_minor, reservation.currency)}.
               </p>
               <p className="mt-2">A confirmation has been recorded against your reservation.</p>
@@ -214,8 +296,9 @@ export function CheckoutPage({ token }: { token: string }) {
           {state === 'EXPIRED' && (
             <Outcome tone="bad" heading="Your reservation has ended">
               <p>
-                This jacket has been offered to the next person in line. If your card showed a
-                pending authorisation, it has been released and you have not been charged.
+                {reservation.quantity === 1 ? 'This jacket has' : 'These jackets have'} been offered
+                to the next person in line. If your card showed a pending authorisation, it has
+                been released and you have not been charged.
               </p>
             </Outcome>
           )}
@@ -256,6 +339,14 @@ export function CheckoutPage({ token }: { token: string }) {
 
           {state === 'HELD' && (
             <>
+              {reservation.quantity < reservation.quantity_requested && (
+                <PartialOffer reservation={reservation} onPass={() => void pass()} passing={passing} />
+              )}
+              {passFailure && (
+                <div className="mb-4">
+                  <Alert tone="bad">{passFailure}</Alert>
+                </div>
+              )}
               {settlement && settlement.outcome !== 'sold' && (
                 <div className="mb-4">
                   {settlement.outcome === 'expired' ? (
