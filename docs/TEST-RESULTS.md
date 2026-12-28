@@ -1062,10 +1062,21 @@ it is checking. They are now scoped to the reservation under test, which is both
 self-contained. Whether that was the cause I cannot say; the failures had already stopped
 before the change.
 
-The things it is *not*: `vitest.config.ts` sets `fileParallelism: false`, so files do not
-overlap, and `resetScenario` does delete `refunds` and `reservation_units` (verified in
-`tests/db/helpers.ts`). If it returns, the first thing to check is whether a `pg_cron` worker
-pass is firing mid-test against the same database.
+The things it is *not*. `vitest.config.ts` sets `fileParallelism: false`, so files do not
+overlap, and `resetScenario` does delete `refunds` and `reservation_units`.
+
+It recurred once more in Phase 13, four failures, same file, same shape. The obvious
+suspect — the `pg_cron` worker firing a real pass mid-test — was investigated and **ruled
+out**: the Vault secrets are not set on this machine, so every scheduled run fails before
+reaching the worker (`cron.job_run_details` reports `failed`, `net._http_response` is
+empty), and sampling `pg_stat_activity` through a complete run showed nothing writing to the
+database except the tests' own connections and Realtime's read-only poller.
+
+The scheduled job is now unscheduled before any suite runs
+(`tests/support/global-setup.ts`), because a background worker racing the tests is a real
+hazard the moment anyone follows README step 5 and configures the local Vault secrets. That
+is a guard worth having on its own terms. It is **not** a fix for this, and is not presented
+as one — the cause is still unknown.
 
 ### Not run in this phase
 
@@ -1224,10 +1235,21 @@ it is checking. They are now scoped to the reservation under test, which is both
 self-contained. Whether that was the cause I cannot say; the failures had already stopped
 before the change.
 
-The things it is *not*: `vitest.config.ts` sets `fileParallelism: false`, so files do not
-overlap, and `resetScenario` does delete `refunds` and `reservation_units` (verified in
-`tests/db/helpers.ts`). If it returns, the first thing to check is whether a `pg_cron` worker
-pass is firing mid-test against the same database.
+The things it is *not*. `vitest.config.ts` sets `fileParallelism: false`, so files do not
+overlap, and `resetScenario` does delete `refunds` and `reservation_units`.
+
+It recurred once more in Phase 13, four failures, same file, same shape. The obvious
+suspect — the `pg_cron` worker firing a real pass mid-test — was investigated and **ruled
+out**: the Vault secrets are not set on this machine, so every scheduled run fails before
+reaching the worker (`cron.job_run_details` reports `failed`, `net._http_response` is
+empty), and sampling `pg_stat_activity` through a complete run showed nothing writing to the
+database except the tests' own connections and Realtime's read-only poller.
+
+The scheduled job is now unscheduled before any suite runs
+(`tests/support/global-setup.ts`), because a background worker racing the tests is a real
+hazard the moment anyone follows README step 5 and configures the local Vault secrets. That
+is a guard worth having on its own terms. It is **not** a fix for this, and is not presented
+as one — the cause is still unknown.
 
 ### Not run in this phase
 

@@ -6,6 +6,8 @@ import { defineConfig, devices } from '@playwright/test'
  */
 export default defineConfig({
   testDir: './tests/e2e',
+  // Same reason as the Vitest suite: stop pg_cron's worker racing the specs.
+  globalSetup: './tests/support/global-setup.ts',
   // One shared database. Parallel specs would fight over the same three jackets.
   workers: 1,
   fullyParallel: false,
