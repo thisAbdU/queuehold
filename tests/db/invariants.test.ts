@@ -10,6 +10,7 @@ import {
   restock,
   restockAndActivate,
   rows,
+  unitsOf,
 } from './helpers'
 
 /**
@@ -56,16 +57,27 @@ describe('database-enforced invariants', () => {
       [other.id],
     )
 
+    // The forged reservation itself is allowed; claiming a jacket another live
+    // reservation already holds is not.
+    const forged = await one<{ id: string }>(
+      db,
+      `insert into public.reservations
+         (product_id, customer_id, waitlist_entry_id, token_hash, state,
+          quantity, quantity_requested, unit_amount_minor, amount_minor, currency,
+          ttl_seconds, activated_at, expires_at)
+       values ($1, $2, $3, extensions.digest('forged', 'sha256'), 'HELD',
+               1, 1, $4, $4, $5, $6, now(), now() + interval '30 minutes')
+       returning id`,
+      [PRODUCT_ID, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+    )
+
+    const heldUnit = (await unitsOf(db, held!.reservation_id))[0]!
     await expect(
       db.query(
-        `insert into public.reservations
-           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
-            state, amount_minor, currency, ttl_seconds, activated_at, expires_at)
-         values ($1, $2, $3, $4, extensions.digest('forged', 'sha256'),
-                 'HELD', $5, $6, $7, now(), now() + interval '30 minutes')`,
-        [PRODUCT_ID, held!.inventory_unit_id, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+        'insert into public.reservation_units (reservation_id, inventory_unit_id) values ($1, $2)',
+        [forged.id, heldUnit.inventory_unit_id],
       ),
-    ).rejects.toThrow(/reservations_one_active_per_unit/)
+    ).rejects.toThrow(/reservation_units_one_live_per_unit/)
   })
 
   it('refuses a second sale of the same jacket', async () => {
@@ -85,16 +97,30 @@ describe('database-enforced invariants', () => {
       [other.id],
     )
 
+    const soldUnit = (await unitsOf(db, sold!.reservation_id))[0]!
+    await db.query(`update public.reservation_units set state = 'SOLD' where reservation_id = $1`, [
+      sold!.reservation_id,
+    ])
+
+    const forged = await one<{ id: string }>(
+      db,
+      `insert into public.reservations
+         (product_id, customer_id, waitlist_entry_id, token_hash, state,
+          quantity, quantity_requested, unit_amount_minor, amount_minor, currency,
+          ttl_seconds, activated_at, expires_at, finalized_at)
+       values ($1, $2, $3, extensions.digest('forged2', 'sha256'), 'SOLD',
+               1, 1, $4, $4, $5, $6, now(), now(), now())
+       returning id`,
+      [PRODUCT_ID, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+    )
+
     await expect(
       db.query(
-        `insert into public.reservations
-           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
-            state, amount_minor, currency, ttl_seconds, activated_at, expires_at, finalized_at)
-         values ($1, $2, $3, $4, extensions.digest('forged2', 'sha256'),
-                 'SOLD', $5, $6, $7, now(), now(), now())`,
-        [PRODUCT_ID, sold!.inventory_unit_id, other.id, entry.id, PRICE_MINOR, CURRENCY, DEFAULT_TTL_SECONDS],
+        `insert into public.reservation_units (reservation_id, inventory_unit_id, state)
+         values ($1, $2, 'SOLD')`,
+        [forged.id, soldUnit.inventory_unit_id],
       ),
-    ).rejects.toThrow(/reservations_one_sale_per_unit/)
+    ).rejects.toThrow(/reservation_units_one_live_per_unit/)
   })
 
   it('refuses a second live reservation for the same customer', async () => {
@@ -106,16 +132,17 @@ describe('database-enforced invariants', () => {
       [PRODUCT_ID],
     )
 
+    void freeUnit
     await expect(
       db.query(
         `insert into public.reservations
-           (product_id, inventory_unit_id, customer_id, waitlist_entry_id, token_hash,
-            state, amount_minor, currency, ttl_seconds, activated_at, expires_at)
-         values ($1, $2, $3, $4, extensions.digest('forged3', 'sha256'),
-                 'HELD', $5, $6, $7, now(), now() + interval '30 minutes')`,
+           (product_id, customer_id, waitlist_entry_id, token_hash,
+            state, quantity, quantity_requested, unit_amount_minor, amount_minor,
+            currency, ttl_seconds, activated_at, expires_at)
+         values ($1, $2, $3, extensions.digest('forged3', 'sha256'),
+                 'HELD', 1, 1, $4, $4, $5, $6, now(), now() + interval '30 minutes')`,
         [
           PRODUCT_ID,
-          freeUnit.id,
           first!.customer_id,
           (await one<{ id: string }>(db, 'select id from public.waitlist_entries where customer_id = $1', [
             first!.customer_id,

@@ -17,7 +17,9 @@ const RESET_ORDER = [
   'notifications',
   'payment_operations',
   'stripe_events',
+  'refunds',
   'payments',
+  'reservation_units',
   'reservations',
   'waitlist_entries',
   'inventory_units',
@@ -94,10 +96,34 @@ export interface Allocation {
   customer_id: string
   customer_email: string
   customer_name: string
-  inventory_unit_id: string
+  quantity: number
+  quantity_requested: number
   amount_minor: number
   currency: string
   idempotency_key: string
+}
+
+/** The jackets a reservation holds, in allocation order. */
+export async function unitsOf(db: Client, reservationId: string): Promise<{ inventory_unit_id: string; state: string }[]> {
+  return rows(
+    db,
+    `select inventory_unit_id, state from public.reservation_units
+      where reservation_id = $1 order by created_at, id`,
+    [reservationId],
+  )
+}
+
+/** Set what every waiting customer asks for, so partial offers can be staged. */
+export async function setRequestedQuantity(db: Client, quantity: number, limit?: number): Promise<void> {
+  if (limit === undefined) {
+    await db.query('update public.waitlist_entries set quantity_requested = $1', [quantity])
+    return
+  }
+  await db.query(
+    `update public.waitlist_entries set quantity_requested = $1
+      where id in (select id from public.waitlist_entries order by position limit $2)`,
+    [quantity, limit],
+  )
 }
 
 export async function restock(db: Client, quantity: number): Promise<Allocation[]> {

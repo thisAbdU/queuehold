@@ -151,7 +151,11 @@ describe('FIFO allocation', () => {
       expect(allocated).toHaveLength(3)
 
       // Every worker that won took a different jacket and served a different customer.
-      expect(new Set(allocated.map((a) => a.inventory_unit_id)).size).toBe(3)
+      const claimed = await rows<{ inventory_unit_id: string }>(
+        db,
+        `select inventory_unit_id from public.reservation_units`,
+      )
+      expect(new Set(claimed.map((u) => u.inventory_unit_id)).size).toBe(3)
       expect(new Set(allocated.map((a) => a.customer_id)).size).toBe(3)
       expect(new Set(allocated.map((a) => a.purchase_token)).size).toBe(3)
 
@@ -188,7 +192,11 @@ describe('FIFO allocation', () => {
 
       const allocated = results.flat()
       expect(allocated).toHaveLength(10)
-      expect(new Set(allocated.map((a) => a.inventory_unit_id)).size).toBe(10)
+      const claimed = await rows<{ inventory_unit_id: string }>(
+        db,
+        `select inventory_unit_id from public.reservation_units`,
+      )
+      expect(new Set(claimed.map((u) => u.inventory_unit_id)).size).toBe(10)
       expect(new Set(allocated.map((a) => a.customer_id)).size).toBe(10)
 
       const serials = await rows<{ serial: string }>(

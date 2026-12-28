@@ -144,7 +144,9 @@ describe('the exact-deadline race', () => {
       expect(await reservationState(db, id)).toBe('CAPTURING')
       const unit = await one<{ state: string }>(
         db,
-        'select u.state from public.inventory_units u join public.reservations r on r.inventory_unit_id = u.id where r.id = $1',
+        `select u.state from public.inventory_units u
+          join public.reservation_units ru on ru.inventory_unit_id = u.id
+         where ru.reservation_id = $1`,
         [id],
       )
       expect(unit.state).toBe('HELD')

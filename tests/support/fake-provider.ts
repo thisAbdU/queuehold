@@ -5,6 +5,8 @@ import {
   type IntentStatus,
   type PaymentIntentView,
   type PaymentProvider,
+  type RefundStatus,
+  type RefundView,
 } from '../../supabase/functions/_shared/provider.ts'
 
 export type FaultKind =
@@ -27,6 +29,7 @@ export type Operation =
   | 'retrieveIntent'
   | 'captureIntent'
   | 'cancelIntent'
+  | 'refundIntent'
   | 'findIntentByReservation'
 
 /**
@@ -47,6 +50,9 @@ export class FakePaymentProvider implements PaymentProvider {
    * have against the real API.
    */
   private readonly idempotencyErrors = new Map<string, ProviderDefiniteError>()
+  readonly refunds = new Map<string, RefundView>()
+  /** Status the next refund settles into. Stripe can hold a refund pending for days. */
+  private refundStatus: RefundStatus = 'succeeded'
   private readonly faults = new Map<Operation, Fault>()
   private readonly used = new Map<Operation, number>()
   private sequence = 0
@@ -59,6 +65,19 @@ export class FakePaymentProvider implements PaymentProvider {
   clearFaults(): void {
     this.faults.clear()
     this.used.clear()
+  }
+
+  /** Make the next refunds settle as something other than succeeded. */
+  setRefundStatus(status: RefundStatus): void {
+    this.refundStatus = status
+  }
+
+  refundedTotal(): number {
+    let total = 0
+    for (const refund of this.refunds.values()) {
+      if (refund.status === 'succeeded') total += refund.amountMinor
+    }
+    return total
   }
 
   countOf(op: Operation): number {
@@ -192,6 +211,46 @@ export class FakePaymentProvider implements PaymentProvider {
     // 'lost': the money IS captured and the caller is told nothing.
     if (fault?.kind === 'lost') this.raise({ kind: 'ambiguous', code: fault.code }, 'captureIntent')
     return { ...intent }
+  }
+
+  async refundIntent(
+    paymentIntentId: string,
+    args: { idempotencyKey: string; amountMinor: number },
+  ): Promise<RefundView> {
+    this.calls.push({ op: 'refundIntent', id: paymentIntentId })
+    const fault = this.take('refundIntent')
+    if (fault && fault.kind !== 'lost') this.raise(fault, 'refundIntent')
+
+    const cachedError = this.idempotencyErrors.get(args.idempotencyKey)
+    if (cachedError) throw cachedError
+
+    // Stripe replays the stored refund for a repeated key rather than issuing a second.
+    const existingId = this.idempotency.get(args.idempotencyKey)
+    let refund = existingId ? this.refunds.get(existingId) : undefined
+    if (!refund) {
+      const intent = this.require(paymentIntentId)
+      if (intent.status !== 'succeeded') {
+        const rejection = new ProviderDefiniteError(
+          `cannot refund intent in status ${intent.status}`,
+          'charge_not_captured',
+        )
+        this.idempotencyErrors.set(args.idempotencyKey, rejection)
+        throw rejection
+      }
+      refund = {
+        id: `re_fake_${++this.sequence}`,
+        status: this.refundStatus,
+        amountMinor: args.amountMinor,
+        currency: intent.currency,
+        paymentIntentId,
+      }
+      this.refunds.set(refund.id, refund)
+      this.idempotency.set(args.idempotencyKey, refund.id)
+    }
+
+    // 'lost': the refund exists at Stripe and the caller is told nothing.
+    if (fault?.kind === 'lost') this.raise({ kind: 'ambiguous', code: fault.code }, 'refundIntent')
+    return { ...refund }
   }
 
   async cancelIntent(id: string, args: { idempotencyKey: string }): Promise<PaymentIntentView> {
