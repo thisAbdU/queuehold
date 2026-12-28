@@ -37,9 +37,10 @@ rather than as my own findings:
 | RQ-1 | A capture retried after a definite failure could never succeed | *"What does Stripe answer the second time, and does he get the jacket?"* |
 | RQ-2 | Restock had no way to tell a retry from a second request | *"My internet drops before the answer comes back, and I press it again."* |
 
-Phase 11 adds four more, from extending the application with multi-quantity reservations,
+Phase 11 adds five more, from extending the application with multi-quantity reservations,
 partial offers and partial refunds. AI-14 is the one worth reading: a partial refund that
-could free a jacket another customer had already paid for.
+could free a jacket another customer had already paid for. AI-18 was found by deploying —
+a pass that worked perfectly and told the customer it had failed.
 
 ---
 
@@ -1358,6 +1359,59 @@ function form, and the same test found it before the commit. Both migrations now
 about remembering — it is that the guard is worth more than the memory.
 
 ---
+
+### AI-18 · A successful pass was reported to the customer as a quarantine
+
+**Severity:** medium (no financial or inventory impact; the customer was told their action
+had failed when it had succeeded) · **Found by:** **deployment verification against the
+hosted project** · **Commit:** `fix: report a completed pass as declined, not quarantined`
+
+**What happened.** The first live call to `decline` on the deployed stack returned:
+
+```json
+{"outcome": "quarantined", "detail": "declined", "state": "EXPIRED"}
+```
+
+The database had done everything correctly — reservation `EXPIRED` with `declined_at` set,
+both claims `RELEASED`, both jackets `AVAILABLE`, the queue entry back to `WAITING` at
+position 1 with `passed_round` set. Only the status handed back to the browser was wrong,
+and the purchase page renders it as *"Could not pass on this offer (quarantined)."*
+
+**Why it was wrong.** `finalize_cancellation` was extended to report `'declined'` for a pass
+and `'expired'` for a lapsed hold. The shared cancel path still read:
+
+```ts
+status: result === 'expired' ? 'expired' : 'quarantined'
+```
+
+so the new return value fell through to the quarantine branch — at **two** call sites. The
+SQL function and its TypeScript caller were changed in the same commit and the vocabulary
+between them was not kept in step.
+
+**Why no test caught it.** Every test of passing went through the SQL directly —
+`claim_offer_decline` then `finalize_cancellation` — and asserted on database state, which
+was correct throughout. Nothing asserted on what `declineOffer()` *returned*. The seam
+between a correct database and a correct report to the customer was untested, and that seam
+is the entire bug.
+
+**The correction.** Both call sites treat `'expired'` and `'declined'` as the release
+succeeding; only an unrecognised result is a quarantine. Two tests added at the orchestration
+level: one asserting a pass reports `declined` *and* that the release really happened, and
+one asserting a genuine cancel rejection still reports `quarantined` with the jackets
+withheld — so the fix cannot have been made by weakening the quarantine path.
+
+Run against the pre-fix code:
+
+```
+AssertionError: expected 'quarantined' to be 'declined'
+```
+
+Confirmed fixed on the deployed stack: `{"outcome": "declined", "detail": "declined"}`.
+
+**What this says about the review process.** 170 passing tests, a clean build, and a feature
+that reported failure to every customer who used it. Testing the database and testing the
+contract the browser sees are different things; I had done the first thoroughly and the
+second not at all. It took one real request against the deployed system to find it.
 
 ## Defects in the tests themselves
 

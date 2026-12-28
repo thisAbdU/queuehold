@@ -3,6 +3,7 @@ import Stripe from 'stripe'
 import {
   armAllocations,
   captureReservation,
+  declineOffer,
   reallocate,
   refundReservation,
   settleRefund,
@@ -484,5 +485,83 @@ describe('[simulated] a refunded jacket that has been resold', () => {
       [order!.reservation_id],
     )
     expect(Number(free.n)).toBe(1)
+  })
+})
+
+describe('[simulated] passing on a partial offer, through the orchestration', () => {
+  let client: Client
+  let db: ReturnType<typeof createPgDb>
+  let provider: FakePaymentProvider
+
+  beforeAll(async () => {
+    client = await connect()
+  })
+  afterAll(async () => {
+    await client.end()
+  })
+  beforeEach(async () => {
+    await resetScenario(client)
+    db = createPgDb(client)
+    provider = new FakePaymentProvider()
+  })
+
+  it('reports the pass as declined, not as a quarantine', async () => {
+    // Regression: finalize_cancellation reports 'declined' for a pass, and the shared
+    // cancel path mapped anything but 'expired' to 'quarantined'. The database did the
+    // right thing and the customer was told their pass had failed. Found in production.
+    await setRequestedQuantity(client, 3, 1)
+    await client.query(
+      `insert into public.inventory_units (product_id, serial)
+       select $1, 'JKT-' || lpad(i::text, 3, '0') from generate_series(1, 2) i`,
+      [PRODUCT_ID],
+    )
+    const [offer] = await db.call<Allocation>('allocate_available_inventory', {
+      p_product_id: PRODUCT_ID,
+      p_limit: null,
+      p_purchase_base_url: 'http://localhost:5173',
+      p_actor: 'test',
+    })
+    await armAllocations(db, provider, [offer!])
+    expect(offer!.quantity).toBe(2)
+
+    const outcome = await declineOffer(db, provider, offer!.reservation_id)
+    expect(outcome.status).toBe('declined')
+    expect(outcome.detail).toBe('declined')
+
+    // And the release really happened.
+    expect(await reservationState(client, offer!.reservation_id)).toBe('EXPIRED')
+    const units = await unitsOf(client, offer!.reservation_id)
+    expect(units.every((u) => u.state === 'RELEASED')).toBe(true)
+    const entry = await one<{ state: string; passed_round: number }>(
+      client,
+      'select state, passed_round from public.waitlist_entries order by position limit 1',
+    )
+    expect(entry.state).toBe('WAITING')
+    expect(entry.passed_round).not.toBeNull()
+  })
+
+  it('still reports a genuine quarantine as one', async () => {
+    await setRequestedQuantity(client, 3, 1)
+    await client.query(
+      `insert into public.inventory_units (product_id, serial)
+       select $1, 'JKT-' || lpad(i::text, 3, '0') from generate_series(1, 2) i`,
+      [PRODUCT_ID],
+    )
+    const [offer] = await db.call<Allocation>('allocate_available_inventory', {
+      p_product_id: PRODUCT_ID,
+      p_limit: null,
+      p_purchase_base_url: 'http://localhost:5173',
+      p_actor: 'test',
+    })
+    await armAllocations(db, provider, [offer!])
+
+    // Stripe rejects the cancel and reports the intent in a state we cannot act on.
+    provider.injectFault('cancelIntent', { kind: 'definite', code: 'cancel_rejected' })
+    const outcome = await declineOffer(db, provider, offer!.reservation_id)
+    expect(outcome.status).toBe('quarantined')
+
+    // The jackets are withheld, not released.
+    const units = await unitsOf(client, offer!.reservation_id)
+    expect(units.every((u) => u.state === 'HELD')).toBe(true)
   })
 })

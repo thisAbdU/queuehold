@@ -384,7 +384,13 @@ async function cancelAndFinalize(
       p_result: 'canceled',
       p_detail: 'no_payment_intent',
     })
-    return { reservationId, status: result === 'expired' ? 'expired' : 'quarantined', detail: result }
+    // finalize_cancellation reports 'expired' for a lapsed hold and 'declined' for a pass.
+    // Both are the release succeeding; only an unrecognised result is a quarantine.
+    return {
+      reservationId,
+      status: result === 'expired' || result === 'declined' ? 'expired' : 'quarantined',
+      detail: result,
+    }
   }
 
   let canceled: PaymentIntentView
@@ -442,7 +448,13 @@ async function cancelAndFinalize(
     p_result: 'canceled',
     p_detail: null,
   })
-  return { reservationId, status: result === 'expired' ? 'expired' : 'quarantined', detail: result }
+  // finalize_cancellation reports 'expired' for a lapsed hold and 'declined' for a pass.
+  // Both are the release succeeding; only an unrecognised result is a quarantine.
+  return {
+    reservationId,
+    status: result === 'expired' || result === 'declined' ? 'expired' : 'quarantined',
+    detail: result,
+  }
 }
 
 export interface DeclineOutcome {

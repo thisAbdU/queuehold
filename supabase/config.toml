@@ -363,5 +363,18 @@ verify_jwt = false
 [functions.admin-restock]
 verify_jwt = false
 
+# Same reasoning as every entry here: the platform's JWT check only proves that *a* key
+# was presented, and the publishable anon key is one. Authorisation is done inside each
+# function -- the purchase token for decline, an admin_users lookup for admin-refund, and
+# nothing at all for join, which is public and rate limited.
+[functions.decline]
+verify_jwt = false
+
+[functions.admin-refund]
+verify_jwt = false
+
+[functions.join]
+verify_jwt = false
+
 [functions.worker]
 verify_jwt = false

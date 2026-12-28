@@ -1244,6 +1244,156 @@ pass is firing mid-test against the same database.
 - **The deployment.** Nothing in this phase has been applied to the hosted project; the four
   migrations and three new Edge Functions exist only locally.
 
+## Phase 12 — deployment of Phase 11 to the hosted project
+
+All seven pending migrations and all eight Edge Functions are live on
+`lkqyfczdylnmhzeggvwl` (Supabase, Frankfurt).
+
+### The backfill was exercised on populated data first
+
+Locally, migrations only ever run against an empty database, so the statement that moves
+existing reservations into `reservation_units` had never processed a row. Before pushing to
+a database with live data, it was run against a deliberately populated one:
+
+```
+$ supabase db reset --version 20261227030000      # the pre-feature schema
+$ # ...restock, arm, then drive one reservation to SOLD, one to EXPIRED, one to QUARANTINED
+$ supabase migration up
+
+SOLD        -> unit SOLD     | released_at null | inventory SOLD
+EXPIRED     -> unit RELEASED | released_at set  | inventory AVAILABLE
+QUARANTINED -> unit HELD     | released_at null | inventory QUARANTINED
+orphans (reservations with no claim): 0
+live claims per jacket (must all be 1): 1
+```
+
+`QUARANTINED` keeping its unit claimed is the case that matters: an unknown outcome must not
+release inventory, and the backfill preserves that. Two probes against the migrated rows:
+
+```
+refund claim on a pre-migration sale: claimed
+allocation after migration: 1 offered
+```
+
+The hosted database turned out to hold no reservations or stock at push time, so the backfill
+had nothing to do there — but it was the right thing to check before a column drop on live
+data, and it is the evidence that the path works.
+
+```
+$ supabase db push
+Applying migration 20261227030000_stock_cap.sql...
+Applying migration 20261228100000_restock_request_id.sql...
+Applying migration 20261228100100_capture_key_rotation.sql...
+Applying migration 20261228110000_multi_quantity.sql...
+Applying migration 20261228110100_partial_offers.sql...
+Applying migration 20261228110200_refunds.sql...
+Applying migration 20261228110300_join_waitlist.sql...
+Finished supabase db push.
+
+$ supabase functions deploy
+Deployed Functions on project lkqyfczdylnmhzeggvwl: admin-refund, admin-restock,
+checkout, decline, join, pay, stripe-webhook, worker
+```
+
+### Authorisation boundaries on the deployed endpoints
+
+```
+GET  /join                                   200  {"products":[{"id":"…","name":"Classic Jacket",…}]}
+POST /decline        token "nope"            400  {"error":"invalid_token"}
+POST /admin-refund   no Authorization        401  {"error":"unauthorized"}
+POST /admin-refund   anon key as the bearer  401  {"error":"unauthorized"}
+```
+
+The last line is the one worth keeping: `verify_jwt` is off on these functions, and the
+publishable key — which every browser has — still does not get past `admin-refund`.
+
+### The whole feature, live, against real Stripe
+
+```
+join as the person at position 1, asking for 3   {"outcome":"updated","position":1,"quantity":3}
+restock 2 against a request for 3                 1 reservation armed
+
+reservation: HELD  quantity 2 of 3  unit 18900  total 37800
+claims:      {'HELD': 2}
+Stripe:      {"amount":37800,"capture_method":"manual","livemode":false,
+              "status":"requires_payment_method"}
+```
+
+A partial offer on the deployed stack: two jackets held against a request for three, one
+PaymentIntent for exactly two jackets' worth, manual capture, test mode.
+
+```
+customer passes                     {"outcome":"declined","detail":"declined"}
+reservation                         EXPIRED, declined_at set
+claims                              {'RELEASED': 2}
+inventory                           {'AVAILABLE': 2}
+queue head                          position 1, WAITING, passed_round 1
+```
+
+The `pg_cron` worker then offered those two jackets to positions 2 and 3 on its own, without
+being asked — round exclusion holding against a real scheduler rather than a test harness.
+Restocking the third jacket bumped the round and the passer was offered stock again.
+
+```
+authorise with pm_card_visa         intent status: requires_capture
+POST /pay                           {"outcome":"sold","state":"SOLD"}
+POST /admin-refund  quantity 1      {"outcome":"released","detail":"released"}
+POST /admin-refund  again           {"outcome":"refused","detail":"exceeds_quantity"}
+
+our record    {"quantity":1,"amount_minor":18900,"status":"succeeded","source":"admin",
+               "released":true,"stripe_refund_id":"re_3UrbRF0geezrkSdJ0lJmKuY2"}
+Stripe's      {"id":"re_3UrbRF0geezrkSdJ0lJmKuY2","amount":18900,"status":"succeeded"}
+```
+
+### The refund webhook, delivered by Stripe
+
+The hosted webhook endpoint had to be subscribed to the refund events first — without them a
+dashboard refund would never have reached the application. `refund.created`,
+`refund.updated` and `refund.failed` were added to
+`we_1Ur20H0geezrkSdJu8crG3Qd`; `charge.refunded` was deliberately not, for the reason given
+in `docs/ARCHITECTURE.md`.
+
+Stripe then delivered **two** events for one refund, and both were processed:
+
+```
+stripe_events   refund.created   processed
+                refund.updated   processed
+refunds         1 row            re_3UrbRF0geezrkSdJ0lJmKuY2
+claims          REFUNDED: 1
+```
+
+Two deliveries, one refund row, one released jacket. This is the item listed as *not run* in
+Phase 11 — a refund event delivered by Stripe itself rather than constructed in a test — and
+it is now run.
+
+Final state, reconciled:
+
+```
+inventory  {'HELD': 2, 'AVAILABLE': 1}        3 units, the cap respected
+claims     {'HELD': 2, 'RELEASED': 3, 'REFUNDED': 1}
+audit      refund.released, refund.claimed, sale.finalized, capture.claimed,
+           offer.passed, offer.declined, reservation.allocated, …
+```
+
+### What deployment found
+
+One defect, recorded as AI-18: the first live `decline` returned `"outcome":"quarantined"`
+while the database had done everything correctly. `finalize_cancellation` reports `'declined'`
+for a pass and two call sites still mapped anything but `'expired'` to a quarantine. Every
+existing test of passing drove the SQL directly and asserted on database state, so the seam
+between a correct database and a correct report to the browser was untested.
+
+Fixed, covered by two orchestration-level tests (one of which asserts a genuine quarantine is
+still reported as one, so the fix cannot have come from weakening that path), redeployed, and
+re-confirmed live.
+
+### Not done in this phase
+
+- **The browser bundle was not redeployed.** The hosted database and Edge Functions now carry
+  the new features; the Vercel frontend still serves the previous build, so `/join`, the
+  accept/pass controls and the refund button are not yet on the public demo.
+- **Playwright still has not run**, here or against the deployment.
+
 ## Not yet run
 
 Still **not** claimed to pass anywhere:
