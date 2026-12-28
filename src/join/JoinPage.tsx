@@ -136,6 +136,7 @@ export function JoinPage() {
                 {QUANTITIES.map((n) => (
                   <label
                     key={n}
+                    data-quantity={n}
                     className={`flex flex-1 cursor-pointer items-center justify-center border px-3 py-2 text-[13px] ${
                       quantity === n
                         ? 'border-accent-500 bg-accent-50 font-semibold text-accent-700'

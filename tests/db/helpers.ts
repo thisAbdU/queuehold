@@ -12,7 +12,14 @@ export const DEFAULT_TTL_SECONDS = 1800
 
 const SEED_SQL = readFileSync('supabase/seed.sql', 'utf8')
 
-const RESET_ORDER = [
+/**
+ * Children first, so the ON DELETE RESTRICT foreign keys are satisfied without CASCADE.
+ *
+ * Exported because the Playwright suite resets the same database. It used to keep its own
+ * copy of this list, which went stale the moment a table was added -- every e2e spec failed
+ * on `reservation_units_reservation_id_fkey`.
+ */
+export const RESET_ORDER = [
   'audit_logs',
   'notifications',
   'payment_operations',
@@ -29,7 +36,7 @@ const RESET_ORDER = [
 ]
 
 /** Identity sequences, rewound on the sequence itself so no table lock is taken. */
-const RESET_SEQUENCES: [string, string][] = [
+export const RESET_SEQUENCES: [string, string][] = [
   ['public.waitlist_entries', 'position'],
   ['public.audit_logs', 'id'],
 ]

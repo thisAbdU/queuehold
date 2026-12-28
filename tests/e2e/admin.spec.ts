@@ -52,7 +52,9 @@ test.describe('administrator dashboard', () => {
   test('counts down each live reservation from thirty minutes', async ({ page }) => {
     await restockWithFakeIntents(1)
     await signIn(page)
-    const timeLeft = page.locator('table tbody tr').first().locator('td').last()
+    // Addressed by name rather than by position: a positional selector silently retargets
+    // the moment a column is added, which is exactly what happened when Refund arrived.
+    const timeLeft = page.locator('table tbody tr').first().locator('[data-cell="time-left"]')
     // The exact 1800 seconds is asserted against the database in tests/db and
     // tests/stripe. What matters here is that the interface shows a live window close to
     // thirty minutes, without sitting on a one-second timing cliff.

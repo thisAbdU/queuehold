@@ -28,7 +28,12 @@ test.describe('[real-stripe] purchase journey', () => {
    * title is ambiguous. Find the one that actually holds the card inputs instead.
    */
   async function cardFrame(page: import('@playwright/test').Page) {
-    const deadline = Date.now() + 20_000
+    // 20s was too tight. The Payment Element mounts its skeleton quickly and then loads
+    // the card inputs over the network; observed here taking anywhere from 3s to past 20s
+    // for the same code on the same machine. A longer budget does not weaken anything --
+    // the test still has to fill a real card and reconcile a real capture -- it just stops
+    // Stripe's load time from deciding the result.
+    const deadline = Date.now() + 60_000
     while (Date.now() < deadline) {
       for (const frame of page.frames()) {
         const found = await frame

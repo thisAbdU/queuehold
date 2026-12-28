@@ -119,7 +119,7 @@ export function ReservationsPanel({
                     <td className={TD}>
                       <PaymentStatusBadge status={payment?.status ?? null} />
                     </td>
-                    <td className={`${TD} tabular text-right`}>
+                    <td data-cell="quantity" className={`${TD} tabular text-right`}>
                       <span className="font-medium text-ink-800">{reservation.quantity}</span>
                       <span className="text-ink-400"> of {reservation.quantity_requested}</span>
                       {partial && (
@@ -139,14 +139,14 @@ export function ReservationsPanel({
                         </div>
                       )}
                     </td>
-                    <td className={`${TD} text-right`}>
+                    <td data-cell="time-left" className={`${TD} text-right`}>
                       {reservation.state === 'HELD' ? (
                         <Countdown expiresAt={reservation.expires_at} serverNow={data.serverNow} />
                       ) : (
                         <span className="text-ink-400">—</span>
                       )}
                     </td>
-                    <td className={`${TD} text-right`}>
+                    <td data-cell="refund" className={`${TD} text-right`}>
                       {refundable && onRefund ? (
                         <Button
                           variant="secondary"
