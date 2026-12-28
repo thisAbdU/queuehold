@@ -40,6 +40,13 @@ export class FakePaymentProvider implements PaymentProvider {
   readonly intents = new Map<string, PaymentIntentView>()
   readonly calls: { op: Operation; id: string }[] = []
   private readonly idempotency = new Map<string, string>()
+  /**
+   * Stripe saves the status code and body of the first response for an idempotency key and
+   * replays it on reuse -- a failure included. Modelling only the success half is what let
+   * a capture retried after a definite failure look like it worked here when it could not
+   * have against the real API.
+   */
+  private readonly idempotencyErrors = new Map<string, ProviderDefiniteError>()
   private readonly faults = new Map<Operation, Fault>()
   private readonly used = new Map<Operation, number>()
   private sequence = 0
@@ -162,14 +169,20 @@ export class FakePaymentProvider implements PaymentProvider {
     if (fault && fault.kind !== 'lost') this.raise(fault, 'captureIntent')
 
     const intent = this.require(id)
+
+    const cachedError = this.idempotencyErrors.get(args.idempotencyKey)
+    if (cachedError) throw cachedError
+
     const replayed = this.idempotency.get(args.idempotencyKey) === id && intent.status === 'succeeded'
 
     if (!replayed) {
       if (intent.status !== 'requires_capture') {
-        throw new ProviderDefiniteError(
+        const rejection = new ProviderDefiniteError(
           `cannot capture intent in status ${intent.status}`,
           'payment_intent_unexpected_state',
         )
+        this.idempotencyErrors.set(args.idempotencyKey, rejection)
+        throw rejection
       }
       intent.status = 'succeeded'
       intent.amountReceivedMinor = args.amountMinor

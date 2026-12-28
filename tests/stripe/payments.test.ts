@@ -145,6 +145,17 @@ describe('[simulated] payment flow', () => {
       expect(outcome.status).toBe('failed')
       expect(await reservationState(client, id)).toBe('HELD')
 
+      // The next attempt must reach Stripe under a NEW key. Stripe replays the stored
+      // response for a repeated key, errors included, so reusing the failed attempt's key
+      // would answer every retry with that failure until the hold lapsed.
+      const op = await one<{ idempotency_key: string }>(
+        client,
+        `select idempotency_key from public.payment_operations
+          where reservation_id = $1 and kind = 'capture'`,
+        [id],
+      )
+      expect(op.idempotency_key).not.toBe(`capture:${id}`)
+
       // The customer retries with a good card on the SAME intent.
       provider.authorize(intentId)
       expect((await captureReservation(db, provider, id)).status).toBe('sold')
