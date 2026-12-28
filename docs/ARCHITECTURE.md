@@ -8,9 +8,15 @@
 
 ## The problem
 
-Three jackets come back into stock. Fifty people are waiting. The first three in line each
-get a private link, held for thirty minutes. If one of them does not pay, that jacket goes
-to the next person. Never sell more than three, and never charge anyone twice.
+Three jackets come back into stock. People are waiting, each for one, two or three. The
+front of the queue gets private links, held for thirty minutes. If someone does not pay,
+their jackets go to the next people in line. Never sell more than exist, and never charge
+anyone twice.
+
+When fewer jackets are free than a customer asked for, they are offered what there is --
+a **partial offer** -- which they may take or pass on. A paid order can later be **partially
+refunded**, one jacket at a time, and the refunded jacket goes back into the same FIFO
+pool it came from.
 
 ## Why manual capture
 
@@ -33,11 +39,13 @@ Twelve tables:
 
 | table | role |
 |---|---|
-| `products` | price in integer minor units, currency, the reservation TTL (default 1800s) and `max_units`, the ceiling on physical stock (default 3) |
+| `products` | price in integer minor units, currency, the reservation TTL (default 1800s), `max_units`, and `allocation_round` |
 | `customers` | the people in the queue; email and name, nothing payment-related |
 | `inventory_units` | **one row per physical jacket**, not a counter |
-| `waitlist_entries` | FIFO order from a database-generated `position` identity |
-| `reservations` | the state machine; holds only the SHA-256 of the purchase token |
+| `waitlist_entries` | FIFO order from a database-generated `position` identity, plus `quantity_requested` and `passed_round` |
+| `reservations` | the state machine; holds only the SHA-256 of the purchase token, plus `quantity`, `quantity_requested` and `unit_amount_minor` |
+| `reservation_units` | **the claim**: one row per jacket per reservation, with its own state |
+| `refunds` | one row per Stripe refund, with its own idempotency key and lease |
 | `payments` | exactly one PaymentIntent per reservation, enforced by a plain unique key |
 | `stripe_events` | event id is the primary key, so a replay is a constraint violation |
 | `payment_operations` | durable "I am about to call Stripe" record, written before the call |
@@ -51,13 +59,22 @@ Twelve tables:
 Overselling is arithmetically impossible rather than conditionally avoided:
 
 ```sql
--- at most one live allocation per jacket
-create unique index reservations_one_active_per_unit on public.reservations (inventory_unit_id)
-  where state in ('CREATING','HELD','CAPTURING','CLOSING','QUARANTINED');
+-- THE invariant. A jacket is claimed by at most one reservation that still wants it.
+-- RELEASED and REFUNDED rows fall out of the index, which is exactly how an expired hold
+-- and a refunded jacket become allocatable again.
+create unique index reservation_units_one_live_per_unit
+  on public.reservation_units (inventory_unit_id)
+  where state in ('HELD', 'SOLD');
 
--- each jacket sold at most once
-create unique index reservations_one_sale_per_unit on public.reservations (inventory_unit_id)
-  where state = 'SOLD';
+-- A refund can never have released inventory without Stripe confirming it.
+alter table public.refunds add constraint refund_release_requires_success
+  check (not released or status = 'succeeded');
+
+-- The order total is derived from the per-jacket snapshot, never independently supplied.
+alter table public.reservations add constraint reservation_amount_is_unit_times_quantity
+  check (amount_minor = unit_amount_minor * quantity);
+alter table public.reservations add constraint reservation_offer_within_request
+  check (quantity <= quantity_requested);
 
 -- one live reservation, and one purchase, per customer per product
 create unique index reservations_one_active_per_customer on public.reservations (product_id, customer_id)
@@ -75,10 +92,120 @@ alter table public.payments      add check (livemode = false);
 alter table public.stripe_events add check (livemode = false);
 ```
 
-Three `inventory_units` rows exist. Each can carry at most one live reservation *and* at
-most one `SOLD` reservation. A fourth sale has nowhere to live. `tests/db/invariants.test.ts`
-proves each of these by writing directly to the tables as a superuser, bypassing every
-line of application code.
+Three `inventory_units` rows exist. Each can be claimed by at most one reservation that
+still holds or owns it, so a fourth sale has nowhere to live however many jackets each
+reservation covers. `tests/db/invariants.test.ts` proves each of these by writing directly
+to the tables as a superuser, bypassing every line of application code.
+
+### Why the claim moved to its own table
+
+`reservations.inventory_unit_id` was a single FK carrying two partial unique indexes. One
+reservation now holds N jackets, so the claim became a row per jacket with its own state --
+`HELD`, `SOLD`, `RELEASED`, `REFUNDED` -- and one partial unique index over it is still the
+entirety of "never oversell".
+
+Per-unit state is also what makes a partial refund expressible: refunding one jacket of
+three moves one row, and the remaining two stay sold. Every historical reservation was
+backfilled as a single-unit row with quantity 1, so older records read identically through
+the new shape. A `QUARANTINED` reservation keeps its units `HELD` -- still claimed,
+deliberately, because an unknown outcome never releases inventory.
+
+## Multi-quantity and partial offers
+
+A waiting customer records `quantity_requested` (1-3, validated in the browser, in
+`join_waitlist`, and by a CHECK constraint under both). When their turn comes, allocation
+takes up to that many available jackets and prices the reservation at
+`unit_amount_minor x quantity`, server-side, from the product row.
+
+If fewer are free than asked for, the reservation is created for what there is. That is the
+only thing that makes an offer partial: `quantity < quantity_requested`.
+
+**FIFO is not bent to make a request fit.** The queue is not searched for someone whose
+smaller request happens to match the stock on hand, because that would let a later, smaller
+request overtake an earlier, larger one. The person at the front gets the partial offer.
+
+### Taking it, or passing
+
+| | |
+|---|---|
+| **Accept** | Paying. There is no separate accept transition, so there is nothing for it to race against. Per the brief, a completed payment completes the original request: the customer leaves the queue with the smaller quantity rather than staying in line for the remainder. The Accept button reveals the payment form and does nothing else. |
+| **Pass** | A real server action, and deliberately the expiry path with a different claim in front of it. `claim_offer_decline` takes the same reservation row lock, moves to `CLOSING`, and the jackets are released only once Stripe confirms the authorisation is dead. |
+
+Because a pass *is* an expiry underneath, everything that makes expiry safe applies to it
+without being re-implemented: `CLOSING` holds the inventory, an ambiguous cancellation
+quarantines rather than releases, and capture / expiry / pass all contend for one row lock
+so exactly one of them can win.
+
+Two things differ at finalisation, both driven by `reservations.declined_at`:
+
+1. The queue entry returns to `WAITING` rather than `MISSED`. `position` is an identity
+   column that is never rewritten, so the original place in line is preserved by not
+   touching it.
+2. `products.allocation_round` is **not** bumped. Every other way inventory becomes
+   available -- restock, expiry, refund -- increments it, and allocation skips any entry
+   whose `passed_round` equals the current round. So the jackets a customer just declined
+   are not offered straight back to them, and any *other* arrival of stock makes them
+   eligible again.
+
+A **full** offer cannot be passed, only taken or left to expire. Declining a full offer
+would be a way to hold the head of the queue indefinitely, and the brief describes passing
+only in the partial case.
+
+## Partial refunds
+
+Same three-step shape as every other external call, and the same rule about ambiguity.
+
+| flow | tx 1 — claim | no transaction — Stripe | tx 2 — finalise |
+|---|---|---|---|
+| refund | `claim_refund` bounds the quantity and the amount under the reservation row lock, and writes a `refunds` row with its own key | `POST /v1/refunds`, key `refund:<reservation_id>:<n>` | `finalize_refund` moves N units `SOLD → REFUNDED`, frees them, bumps the round |
+
+Refunds get their own table rather than a `refund` kind on `payment_operations`, because
+the cardinality differs: `payment_operations` is unique on `(reservation_id, kind)` — at
+most one create, capture or cancel per reservation for all time — and a reservation can be
+partially refunded more than once. Each refund therefore carries its own idempotency key,
+attempt counter and lease, mirroring `claim_recovery_tasks` exactly.
+
+**What makes "never release the same inventory twice" true**, in order:
+
+1. `refunds.released` is set in the same transaction that moves the units, under the
+   reservation row lock. Twenty duplicate deliveries move inventory once.
+2. The per-unit `SOLD → REFUNDED` transition is bounded and only touches rows still `SOLD`,
+   so a second attempt finds nothing to move even if the flag were lost.
+3. The inventory update is driven by **what this statement moved**, not by every `REFUNDED`
+   row on the reservation. An earlier refund's jacket has already gone back to the pool and
+   may belong to someone else by now. (This was a real bug during development — AI-14.)
+4. `refund_release_requires_success` makes a released refund that Stripe did not confirm
+   unrepresentable.
+
+A pending or failed refund releases nothing. An ambiguous one leaves the refund `pending`
+and is replayed by the worker under the same key, so a refund that did go through comes
+back as the same object rather than a second one.
+
+### Refunds issued outside this application
+
+A refund created in the Stripe dashboard arrives as a `refund.created` / `refund.updated`
+webhook with no row of ours behind it. `record_external_refund` is the single entry point:
+it recognises a refund already known by its Stripe id, adopts one we issued but had not yet
+learned the id of, and otherwise records a genuinely external one.
+
+- Not a whole number of jackets → recorded, **nothing released**, status `needs_review`,
+  `ALERT.refund_needs_reconciliation` raised. Guessing a partial jacket is worse than
+  waiting for a human.
+- More jackets than the reservation still holds → releases what remains and flags the
+  difference. It can never release more units than the reservation still owns.
+
+`charge.refunded` is deliberately **not** acted on: it reports a running total rather than
+one refund, so it cannot be made idempotent per refund. The `refund.*` events carry the
+refund id everything keys on.
+
+**The known edge in adoption.** A refund we issued is matched by reservation, amount and
+`stripe_refund_id is null`. If a human issues a refund for exactly the same amount in the
+dashboard during the window where our own refund is claimed but unconfirmed, the webhook
+adopts our row instead of recording theirs, and one jacket is released rather than two
+refunds being recorded. Adoption is still the right default — without it, a refund whose
+response was lost would be recorded twice — and the window is the gap between tx 1 and
+tx 2. It is recorded here rather than guarded against, because the alternative (never
+adopting) turns a common recoverable case into a permanent double record.
 
 ## Reservation state machine
 
@@ -90,13 +217,15 @@ stateDiagram-v2
 
     HELD --> CAPTURING: claim_payment_capture, only while now() < expires_at
     HELD --> CLOSING: claim_reservation_expiry, only at or after expires_at
+    HELD --> CLOSING: claim_offer_decline — customer passed, partial offers only
 
     CAPTURING --> SOLD: Stripe confirmed capture
     CAPTURING --> HELD: capture failed, time remains — customer may retry
     CAPTURING --> CLOSING: capture failed, out of time
     CAPTURING --> QUARANTINED: capture outcome unknown
 
-    CLOSING --> EXPIRED: Stripe confirmed cancel → jacket released, next in line offered
+    CLOSING --> EXPIRED: Stripe confirmed cancel → jackets released, next in line offered
+    SOLD --> SOLD: finalize_refund — N units REFUNDED, back in the pool
     CLOSING --> SOLD: capture won anyway; jacket never left us, so honour it + ALERT
     CLOSING --> QUARANTINED: cancel timed out or ambiguous → jacket withheld
 
@@ -233,6 +362,9 @@ Ambiguity never releases inventory:
 | `pay` | none (token in body) | the browser's post-authorisation call; asks the database whether capture may proceed |
 | `stripe-webhook` | Stripe signature | verified event intake |
 | `admin-restock` | Supabase Auth + `admin_users` | add jackets and offer them down the queue |
+| `admin-refund` | Supabase Auth + `admin_users` | refund whole jackets; the quantity is bounded by the database, not by this endpoint |
+| `decline` | none (token in body) | the customer passes on a partial offer |
+| `join` | none | join the waiting list asking for 1-3; `GET` returns the public product facts the page renders |
 
 `verify_jwt` is **off** for all four. The platform's JWT check only proves that *a* key was
 presented, and the publishable anon key is one — it is not an authorisation control.
@@ -300,6 +432,7 @@ notification delivery is broken.
 |---|---|
 | expirations | `claim_due_expirations` (FOR UPDATE SKIP LOCKED) → cancel each authorisation → release only on confirmation |
 | recovery | `claim_recovery_tasks` → replay interrupted creations, captures and cancellations under the keys stored on their operation rows |
+| refunds | `claim_pending_refunds` → replay refunds whose Stripe outcome was never confirmed, under the same key, releasing nothing until Stripe says succeeded |
 | events | `claim_stuck_events` → re-handle webhook events whose handler died mid-flight |
 | reallocation | offer confirmed-released jackets to the next people in line and arm their links |
 | housekeeping | `close_settled_operations` closes operations their reservation has outgrown |

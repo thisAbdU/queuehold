@@ -1,11 +1,16 @@
 # QueueHold
 
-Three jackets come back into stock. Fifty people are waiting. The first three in line each
-get a private link, held for thirty minutes. If one of them doesn't pay, that jacket goes to
-the next person.
+Three jackets come back into stock. Fifty people are waiting, each for one, two or three.
+The front of the queue gets private links, held for thirty minutes. If someone doesn't pay,
+their jackets go to the next people in line.
 
-Never sell more than three. Never charge anyone twice — not when someone pays the second
-their time runs out, and not when Stripe sends the same message twenty times.
+If fewer are free than you asked for, you're offered what there is — take them, or pass and
+keep your place. A paid order can be refunded one jacket at a time, and that jacket goes
+back to the queue.
+
+Never sell more jackets than exist. Never charge anyone twice — not when someone pays the
+second their time runs out, not when Stripe sends the same message twenty times, and not
+when a refund is delivered twenty times over.
 
 ![Administrator dashboard](docs/screenshots/dashboard.png)
 
@@ -31,7 +36,13 @@ browser bundle on Vercel, the expiry worker on `pg_cron` every minute.
    the queue drops to 47.
 2. Open the **demonstration inbox**, reveal a private link, open it in another tab.
 3. Pay with the test card. The dashboard updates live, without a reload.
-4. Restock again and watch the next person in line receive the next jacket.
+4. Press **Refund 1** on that order. The jacket goes back in the pool and straight to the
+   next person in line.
+
+To see a **partial offer**: open `/join`, enter the name and email of someone already near
+the front of the queue (the dashboard's waiting list shows them), and ask for **3**. That
+updates what they are waiting for. Restock fewer jackets than they asked for and their link
+offers what there is, with **Accept** and **Pass** on it.
 
 Two honest caveats. The database is shared, so whatever a previous visitor did is what you
 will find — restocking gives you a clean run whenever you want one. And watching a
@@ -40,11 +51,30 @@ deadline by hand is a SQL statement, so it needs the local stack below.
 
 ## How it keeps its promises
 
-**It cannot sell a fourth jacket.** There are three `inventory_units` rows. A partial unique
-index allows at most one live reservation per unit and at most one `SOLD` reservation per
-unit. A fourth sale has nowhere to live. Fifty concurrent allocators on fifty separate
-PostgreSQL connections produce exactly three reservations — and they would even with every
-TypeScript guard deleted.
+**It cannot sell a fourth jacket.** There are three `inventory_units` rows. A reservation
+claims jackets through `reservation_units`, one row each, and a partial unique index allows
+at most one claim per jacket that is still `HELD` or `SOLD`. A fourth sale has nowhere to
+live, however many jackets each order covers. Fifty concurrent allocators on fifty separate
+PostgreSQL connections, all asking for two, claim exactly three jackets between them — and
+they would even with every TypeScript guard deleted.
+
+**Asking for more than exists gets you what exists.** Two free against a request for three
+is a partial offer: one reservation for two, priced server-side at unit price × two. The
+queue is never reordered to find a request that happens to fit — that would let a later,
+smaller request overtake an earlier, larger one.
+
+**Passing keeps your place.** `position` is a database identity that is never rewritten, so
+passing restores the entry to `WAITING` without touching it. A pass is the expiry path with
+a different claim in front of it, so the jackets are released only once Stripe confirms the
+authorisation is dead — and the passer is excluded from the round their own pass created, so
+what they just declined isn't offered straight back.
+
+**A refunded jacket is released once, and only once Stripe says so.** `refunds.released` is
+set in the same transaction that moves the units, under the reservation row lock; the
+per-unit `SOLD → REFUNDED` transition is bounded and only touches rows still sold; and the
+inventory update is driven by what that statement moved, not by every refunded row on the
+order. Twenty duplicate webhook deliveries release one jacket. A pending or failed refund
+releases nothing.
 
 **And there cannot be a fourth jacket to begin with.** `products.max_units` is the ceiling,
 checked inside `restock_inventory` under the product row lock, so two administrators
@@ -201,7 +231,7 @@ is server-side and admin-only, and the tests assert the 1800-second default.
 npm run verify         # lint + typecheck + integration tests
 npm run lint           # ESLint
 npm run typecheck      # TypeScript, strict
-npm test               # 144 integration tests against real local PostgreSQL
+npm test               # 170 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only
 npm run test:stripe    # payments, webhooks, recovery, worker
 npx playwright test    # 20 browser tests (+3 gated on real Stripe)
@@ -224,11 +254,36 @@ take exactly the right amount, and an expired authorisation that must take nothi
 node scripts/verify-stripe.mjs
 ```
 
+The refund mechanics are verified against Stripe directly, which needs only a test key:
+
+```bash
+node scripts/verify-refund.mjs
+```
+
 Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESULTS.md)**.
 
 ## Known limitations
 
 - **Not production-ready, and tests passing does not make it so.** See below.
+- **The new surfaces have no browser tests.** The quantity selector, the accept/pass
+  controls and the refund button are covered by typecheck, lint and build only — the
+  Playwright suite could not run in this environment. See `docs/TEST-RESULTS.md`.
+- **Accepting a partial offer is paying.** There is no separate accept transition, so a
+  partial offer left unpaid simply expires like any other. The brief's rule that accepting
+  completes the original request is implemented as: a completed payment marks the queue
+  entry `PURCHASED`, with the smaller quantity, and the customer does not stay in line for
+  the remainder.
+- **A full offer cannot be passed**, only taken or left to expire. Declining a full offer
+  would be a way to hold the head of the queue indefinitely.
+- **An external refund that is not a whole number of jackets releases nothing** and is
+  flagged `needs_review` for a human. Guessing a partial jacket is worse than waiting.
+- **`charge.refunded` is recorded and ignored.** It reports a running total rather than one
+  refund, so it cannot be made idempotent per refund; the `refund.*` events carry the id
+  everything keys on.
+- **Refund adoption has a narrow edge.** A dashboard refund for exactly the amount of one
+  this application has claimed but not yet confirmed is adopted as that refund rather than
+  recorded separately. Documented in `docs/ARCHITECTURE.md`; the alternative turns a common
+  recoverable case into a permanent double record.
 - A delayed webhook that arrives after `expires_at` **loses**, even if the customer
   authorised in time. This is deliberate — trusting `event.created` would let a slow webhook
   charge for a jacket already given away — but it is a real trade-off against the customer.

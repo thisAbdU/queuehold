@@ -1044,6 +1044,29 @@ $ npm run verify
 
 **144 passed · 0 failed · 0 skipped.** Lint and strict type checking clean.
 
+### An intermittent failure I saw and could not reproduce
+
+During this phase the full suite failed three times in a row, always in
+`tests/stripe/refunds.test.ts`, with assertions of the shape *expected 1, got 2* on counts
+of `refunds` rows and `AVAILABLE` jackets. It has not reproduced since: **20 consecutive
+full-suite runs and 6 runs of that file alone, all 170/170**, including a deliberate attempt
+to reproduce the shell conditions of the failing window.
+
+I have not found the cause, so I am recording it rather than calling the suite clean.
+
+What I did find is a real defect in those tests. Several asserted on **global** counts —
+`select id from public.refunds`, `count(*) ... where state = 'AVAILABLE'` — which are facts
+about the whole database, not about the order under test. An assertion like that is coupled
+to every other test in the suite and will fail for reasons that have nothing to do with what
+it is checking. They are now scoped to the reservation under test, which is both correct and
+self-contained. Whether that was the cause I cannot say; the failures had already stopped
+before the change.
+
+The things it is *not*: `vitest.config.ts` sets `fileParallelism: false`, so files do not
+overlap, and `resetScenario` does delete `refunds` and `reservation_units` (verified in
+`tests/db/helpers.ts`). If it returns, the first thing to check is whether a `pg_cron` worker
+pass is firing mid-test against the same database.
+
 ### Not run in this phase
 
 - **Playwright.** The browser suite needs PostgREST and the Edge Functions runtime, both
@@ -1055,6 +1078,171 @@ $ npm run verify
   re-confirmed against the live test-mode API since the change.
 - **The Resend failure path.** Diagnosed and recorded in `docs/AI-REVIEW.md` under Phase 10,
   not corrected and not tested.
+
+## Phase 11 — multi-quantity, partial offers and partial refunds
+
+**Environment note, unchanged from Phase 10.** `public.ecr.aws/supabase/postgrest:v17.2`
+still does not resolve on this machine, so the stack runs without PostgREST and the other
+non-database containers. Every migration applies and the suites below run against a real
+local PostgreSQL 17 over separate connections. The consequences for what could *not* be run
+are listed at the end of this section rather than glossed over.
+
+### Database and orchestration suites
+
+```
+$ supabase db reset
+Applying migration 20261228110000_multi_quantity.sql...
+Applying migration 20261228110100_partial_offers.sql...
+Applying migration 20261228110200_refunds.sql...
+Applying migration 20261228110300_join_waitlist.sql...
+Finished supabase db reset on branch main.
+
+$ npm run verify
+
+> eslint .
+> tsc --noEmit
+> vitest run
+
+ Test Files  11 passed (11)
+      Tests  170 passed (170)
+   Duration  6.91s
+```
+
+**170 passed · 0 failed · 0 skipped.** Lint and strict type checking clean. 144 of these
+are the pre-existing suite, unchanged in intent: the assertions that moved did so because
+the per-jacket claim moved to `reservation_units`, not because anything was relaxed.
+
+```
+$ npm run build
+✓ 79 modules transformed.
+dist/assets/index-DQ-lvSAk.js   489.01 kB │ gzip: 140.39 kB
+✓ built in 285ms
+```
+
+### What the new tests prove
+
+| area | file | evidence |
+|---|---|---|
+| Multi-quantity allocation | `quantity.test.ts` | One customer asking for three gets three jackets on one reservation, one PaymentIntent, priced `unit x 3` server-side. |
+| Partial offers | `quantity.test.ts` | Two free against a request for three produces one reservation for two at `unit x 2`. |
+| FIFO is not bent to fit | `quantity.test.ts` | Position 1 wants three, position 2 wants one, two jackets exist → position 1 gets the partial offer and position 2 stays `WAITING`. |
+| **Concurrent multi-quantity allocation** | `quantity.test.ts` | **50 separate connections**, everyone wanting two, three jackets → every jacket claimed exactly once, three claimed in total, no customer served twice, nothing left available. |
+| Passing holds inventory | `quantity.test.ts` | A pass moves the reservation to `CLOSING` and leaves both jackets `HELD`. Pressing Pass is not a reason to resell a jacket whose authorisation might still capture. |
+| FIFO preserved after passing | `quantity.test.ts` | The queue entry returns to `WAITING` at the same `id` and the same position, and the jackets really are back in the pool. |
+| Round exclusion | `quantity.test.ts` | The released jackets go to the next people in line, never back to the passer; one restock later the passer is at the head of the queue again with a full offer of three. |
+| Full offers cannot be passed | `quantity.test.ts` | `claim_offer_decline` returns `not_partial` and the reservation stays `HELD`. |
+| Pass versus the deadline | `quantity.test.ts` | At `expires_at` the pass is refused with `not_due` — the same strict boundary as capture, read the other way. |
+| **Pass vs capture vs expiry** | `quantity.test.ts` | Three connections racing one reservation → exactly one claim; the jackets stay attached whichever won. |
+| Twenty simultaneous passes | `quantity.test.ts` | One `claimed`, nineteen `already_claimed`, one cancel operation row. |
+| Partial refund | `refunds.test.ts` | One of three refunded at the price paid for it; two stay `SOLD`, one jacket returns to `AVAILABLE`, the order stays `SOLD`. |
+| Excessive refunds | `refunds.test.ts` | Four of three is refused `exceeds_quantity`; after refunding all three, a further one is refused again. |
+| **Concurrent refunds** | `refunds.test.ts` | Three connections refunding the last jacket at once → exactly one `claimed`, two refused. |
+| Pending refunds | `refunds.test.ts` | A refund Stripe reports as pending releases nothing. |
+| Failed refunds | `refunds.test.ts` | A definite Stripe rejection releases nothing, and frees the money so a retry can succeed. |
+| Ambiguous refunds | `refunds.test.ts` | A refund that succeeds at Stripe with the response lost leaves the jackets held; the worker replays the same key and Stripe returns the same refund — **one refund object, one jacket released**. |
+| Reallocation exactly once | `refunds.test.ts` | A refunded jacket is offered to the next person; a second sweep finds nothing, and exactly one live claim exists on it. |
+| External refunds | `refunds.test.ts` | A dashboard-issued `refund.created` releases one jacket and is recorded with `source = 'stripe'`. |
+| **Twenty duplicate refund webhooks** | `refunds.test.ts` | Twenty deliveries of one event id, then twenty *different* events about the same refund → one `REFUNDED` unit, two still `SOLD`, one `refunds` row, one jacket available. |
+| Out-of-order refund webhooks | `refunds.test.ts` | A late `pending` arriving after `succeeded` neither undoes the release nor releases again. |
+| Adoption | `refunds.test.ts` | A refund this application claimed but never learned the id of is adopted by the webhook rather than recorded twice — one row, not two. |
+| Non-whole-jacket refunds | `refunds.test.ts` | 1.5 jackets releases nothing, is stored `needs_review` with a reason, and raises `ALERT.refund_needs_reconciliation`. |
+| **Resold jacket** | `refunds.test.ts` | A jacket refunded, reallocated and paid for by someone else is not taken back by a later refund on the original order. Run against the pre-fix function to confirm it fails (AI-14). |
+
+### AI-14 run against the pre-fix function
+
+```
+$ npx vitest run tests/stripe/refunds.test.ts -t 'resold'
+
+ FAIL  [simulated] a refunded jacket that has been resold >
+       is not freed a second time by a later refund on the same order
+AssertionError: expected 'AVAILABLE' to be 'SOLD'
+```
+
+That is a jacket being taken back from the customer who bought it. After the correction the
+same test passes and the suite is 170/170.
+
+### Real Stripe test mode — refund mechanics
+
+`scripts/verify-refund.mjs` talks to Stripe only, so it runs without the Edge Functions
+stack. Everything below is a live test-mode API call, not a simulation.
+
+```
+$ node scripts/verify-refund.mjs
+
+A three-jacket order, authorised and captured
+PASS  livemode is false: false
+PASS  status after authorisation: "requires_capture"
+PASS  captured total: 56700
+
+Refunding one jacket takes exactly the unit price
+PASS  refund amount: 18900
+PASS  refund status: "succeeded"
+
+Replaying the same idempotency key returns the SAME refund, not a second one
+PASS  replayed refund id: "re_3Urb0y0geezrkSdJ0hJuZACy"
+PASS  amount refunded after replay: 18900
+
+A second refund is a distinct refund under its own key
+PASS  second refund is distinct: true
+PASS  amount refunded after two: 37800
+
+Stripe refuses to refund more than remains — the same bound the database enforces
+PASS  over-refund refused: true
+      Stripe said: StripeInvalidRequestError
+
+Reconciliation
+payment_intent      pi_3Urb0y0geezrkSdJ0vd29sdB
+captured            56700
+refunded            37800
+net to the merchant 18900
+PASS  net equals one jacket: 18900
+
+All refund checks passed against Stripe test mode.
+```
+
+Two of these matter beyond arithmetic. The idempotency replay returning the *same* refund
+id is what makes the ambiguous-outcome retry safe rather than a second refund. And
+`StripeInvalidRequestError` on an over-refund is classified **definite** by
+`rethrow()` in `stripe-provider.ts`, so it reaches `finalize_refund` as `failed` and
+releases nothing — Stripe's bound and the database's bound fail the same way.
+
+### An intermittent failure I saw and could not reproduce
+
+During this phase the full suite failed three times in a row, always in
+`tests/stripe/refunds.test.ts`, with assertions of the shape *expected 1, got 2* on counts
+of `refunds` rows and `AVAILABLE` jackets. It has not reproduced since: **20 consecutive
+full-suite runs and 6 runs of that file alone, all 170/170**, including a deliberate attempt
+to reproduce the shell conditions of the failing window.
+
+I have not found the cause, so I am recording it rather than calling the suite clean.
+
+What I did find is a real defect in those tests. Several asserted on **global** counts —
+`select id from public.refunds`, `count(*) ... where state = 'AVAILABLE'` — which are facts
+about the whole database, not about the order under test. An assertion like that is coupled
+to every other test in the suite and will fail for reasons that have nothing to do with what
+it is checking. They are now scoped to the reservation under test, which is both correct and
+self-contained. Whether that was the cause I cannot say; the failures had already stopped
+before the change.
+
+The things it is *not*: `vitest.config.ts` sets `fileParallelism: false`, so files do not
+overlap, and `resetScenario` does delete `refunds` and `reservation_units` (verified in
+`tests/db/helpers.ts`). If it returns, the first thing to check is whether a `pg_cron` worker
+pass is firing mid-test against the same database.
+
+### Not run in this phase
+
+- **Playwright.** The browser suite needs PostgREST and the Edge Functions runtime, both
+  unavailable here. The existing 20 specs were not executed, and **no new browser tests were
+  written** for the quantity selector, the accept/pass controls or the refund button. Those
+  surfaces are covered by typecheck, lint and build only.
+- **`scripts/verify-stripe.mjs`.** The full webhook loop needs the functions running; it was
+  not re-run.
+- **A refund webhook delivered by Stripe itself.** The refund webhook path is proven against
+  the fake provider and real local PostgreSQL, and the refund *API* mechanics are proven
+  against real Stripe, but no `refund.created` event has been delivered by Stripe to the
+  deployed endpoint and observed end to end.
+- **The deployment.** Nothing in this phase has been applied to the hosted project; the four
+  migrations and three new Edge Functions exist only locally.
 
 ## Not yet run
 

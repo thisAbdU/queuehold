@@ -37,6 +37,10 @@ rather than as my own findings:
 | RQ-1 | A capture retried after a definite failure could never succeed | *"What does Stripe answer the second time, and does he get the jacket?"* |
 | RQ-2 | Restock had no way to tell a retry from a second request | *"My internet drops before the answer comes back, and I press it again."* |
 
+Phase 11 adds four more, from extending the application with multi-quantity reservations,
+partial offers and partial refunds. AI-14 is the one worth reading: a partial refund that
+could free a jacket another customer had already paid for.
+
 ---
 
 ## Human review — initial finding
@@ -1218,6 +1222,143 @@ hurry.
 
 ---
 
+## Phase 11 — multi-quantity, partial offers and partial refunds
+
+Four defects reproduced while extending the application. Three were caught by tests or by
+the repository's own guards; the first was caught by reading the diff, and is the one that
+mattered.
+
+### AI-14 · A partial refund could free a jacket somebody else had already bought
+
+**Severity:** high (overselling) · **Found by:** AI self-review of the diff, before the
+feature was committed · **Commit:** `feat: multi-quantity reservations, partial offers and partial refunds`
+
+**What was generated.** `finalize_refund` moved N units from `SOLD` to `REFUNDED`, then
+freed the inventory rows behind them:
+
+```sql
+update public.inventory_units set state = 'AVAILABLE'
+ where id in (
+   select ru.inventory_unit_id from public.reservation_units ru
+    where ru.reservation_id = v_res_id and ru.state = 'REFUNDED'
+ )
+   and state = 'SOLD';
+```
+
+**Why it was wrong.** The subquery names *every* `REFUNDED` row on the reservation, not the
+ones this call just moved. A jacket refunded earlier has already gone back into the pool and
+been offered to the next person in line. If that person **paid**, their reservation now owns
+it and its `inventory_units` row is `SOLD` again — which is precisely what the `and state =
+'SOLD'` guard was looking for. The second refund on the original order would then flip a
+jacket somebody else had bought back to `AVAILABLE`, and the queue would be offered it a
+third time.
+
+The `and state = 'SOLD'` clause reads like a safety check. It is the opposite: it is the
+condition that makes the bug fire, and only once the resold jacket has been paid for, which
+is why the first version of the regression test did not catch it.
+
+**What could have happened with real payments.** One physical jacket, two paying customers,
+and no constraint violated anywhere — `reservation_units_one_live_per_unit` is satisfied
+because the second reservation's row is legitimately `SOLD`; it is the *inventory* row that
+is lying. The system would have reported three jackets with four owners.
+
+**The correction.** Drive the inventory update from what the statement actually moved:
+
+```sql
+with moved as (
+  update public.reservation_units
+     set state = 'REFUNDED', released_at = now()
+   where id in (select ru.id from public.reservation_units ru
+                 where ru.reservation_id = v_res_id and ru.state = 'SOLD'
+                 order by ru.created_at, ru.id limit v_ref.quantity for update)
+  returning inventory_unit_id
+)
+update public.inventory_units u set state = 'AVAILABLE'
+  from moved m where u.id = m.inventory_unit_id;
+```
+
+**The test proving the correction.** `tests/stripe/refunds.test.ts`, *"is not freed a second
+time by a later refund on the same order"*: refund one of three, let the queue take it, let
+the new customer **pay**, then refund a second jacket from the original order. Run against
+the pre-fix function:
+
+```
+AssertionError: expected 'AVAILABLE' to be 'SOLD'
+```
+
+That is the resold jacket being taken back from the person who bought it.
+
+**What this says about the review process.** My first version of this test resold the jacket
+but did not complete the sale, so the unit was `HELD` rather than `SOLD`, the guard excluded
+it, and the test passed against the broken function. A regression test that has never been
+seen to fail is a guess — recorded again as T-5, because it is the second time in this
+repository that an almost-right test hid a real defect.
+
+### AI-15 · Dropping a column does not break the functions that use it, until it runs
+
+**Severity:** high (expiry stopped working entirely) · **Found by:** AI-assisted testing
+
+`reservations.inventory_unit_id` was replaced by the `reservation_units` join table. Six
+functions referenced it; the migration updated four and missed `claim_reservation_expiry`
+and `claim_payment_capture`, both only in an `audit_logs` insert.
+
+PL/pgSQL does not validate function bodies at creation time, so **every migration applied
+cleanly** and `supabase db reset` reported success. The failure appears when the function
+is first called:
+
+```
+error: record "v_res" has no field "inventory_unit_id"
+```
+
+Eighteen tests failed at once, which is the only reason this was a ten-minute problem rather
+than a production one. The audit of what still referenced the dropped column was done
+afterwards, against the live catalogue rather than by reading:
+
+```sql
+select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public' and p.prosrc like '%inventory_unit_id%';
+```
+
+Worth keeping as a habit: a schema change in this codebase is not finished when the
+migration applies, it is finished when that query returns only the functions you intended.
+
+### AI-16 · A text CASE assigned straight into an enum column
+
+**Severity:** medium (every externally-initiated odd-amount refund errored) · **Found by:**
+AI-assisted testing
+
+`record_external_refund` chose a status inline:
+
+```sql
+case when v_qty < 1 then 'needs_review' else 'pending' end
+```
+
+PostgreSQL types that as `text`, and `refunds.status` is `public.refund_status`, so the
+insert raised `column "status" is of type public.refund_status but expression is of type
+text`. It only fired on the external-refund path, which is the path a human reaches for
+when something has already gone wrong. Fixed with an explicit cast; caught by the
+not-a-whole-number-of-jackets test.
+
+### AI-17 · The privilege regression recurred on new tables, and the test caught it again
+
+**Severity:** medium (anon and authenticated held ALL on two new tables) · **Found by:**
+AI-assisted testing
+
+Supabase's default privileges grant `ALL` on a newly created table in `public` to `anon`
+and `authenticated`, exactly as they do for functions. `reservation_units` and `refunds`
+were created with a `create policy` and a `grant select`, and inherited everything else:
+
+```
+AssertionError: expected [ …(26) ] to deeply equal []
+```
+
+This is the same class of mistake as the one in Phase 10, in its table form rather than its
+function form, and the same test found it before the commit. Both migrations now
+`revoke all … from anon, authenticated` before granting what they intend. The lesson is not
+about remembering — it is that the guard is worth more than the memory.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than
@@ -1260,3 +1401,28 @@ defect reproducible and the fix verifiable.
 
 A simulated provider is only evidence to the extent that it is wrong in the *safe* direction.
 This one was wrong in the other one.
+
+### T-5 · A regression test that could not fail
+
+The first version of *"is not freed a second time by a later refund on the same order"*
+resold the refunded jacket but never completed the new customer's payment. The unit stayed
+`HELD`, the broken query's `and state = 'SOLD'` filter excluded it, and the test passed
+against the unfixed function — reporting success on exactly the defect it was written to
+catch.
+
+Running it against the pre-fix code is what exposed it. That step is cheap and it is the
+only thing that distinguishes a regression test from a hopeful assertion. Same lesson as
+T-4, found a different way: T-4 was a harness too lenient to reproduce a defect, this was a
+scenario that stopped one step short of it.
+
+### T-6 · Tests that asserted on the whole database
+
+Several of the new refund tests checked global counts — every row in `refunds`, every
+`AVAILABLE` jacket — when what they meant was *this order's* refunds and *this order's*
+jackets. A global assertion is coupled to every other test in the suite: it fails for
+reasons unrelated to what it is checking, and it passes for reasons unrelated too.
+
+Found while chasing an intermittent failure in exactly those assertions. The failure has
+not reproduced since (recorded in `docs/TEST-RESULTS.md` rather than claimed as fixed), but
+the coupling was real whether or not it was the cause, and the scoped versions say what they
+actually mean.
