@@ -234,17 +234,19 @@ npm run typecheck      # TypeScript, strict
 npm test               # 170 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only
 npm run test:stripe    # payments, webhooks, recovery, worker
-npx playwright test    # 20 browser tests (+3 gated on real Stripe)
+npx playwright test    # 28 browser tests (+4 gated on real Stripe)
 ```
 
 Concurrency tests use **separate PostgreSQL connections**, not a mocked database. Deadline
 boundaries are exact rather than timed: the deadline is set relative to `now()` inside the
 same transaction as the claim.
 
-The real-Stripe browser journey is gated so it cannot pass by accident:
+The browser specs that need a real authorisation are gated so they cannot pass by
+accident — the three-step purchase journey, and passing on a partial offer, which has to
+cancel an authorisation Stripe actually knows about:
 
 ```bash
-E2E_REAL_STRIPE=1 npx playwright test tests/e2e/payment.spec.ts
+E2E_REAL_STRIPE=1 npx playwright test
 ```
 
 And a full reconciliation of Stripe's own records against Supabase — a capture that must
@@ -265,9 +267,15 @@ Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESU
 ## Known limitations
 
 - **Not production-ready, and tests passing does not make it so.** See below.
-- **The new surfaces have no browser tests.** The quantity selector, the accept/pass
-  controls and the refund button are covered by typecheck, lint and build only — the
-  Playwright suite could not run in this environment. See `docs/TEST-RESULTS.md`.
+- **The refund action is behind "Show settled".** A paid order is a settled reservation,
+  and settled rows are hidden by default, so refunding means ticking that box first. The
+  panel's header says how many settled orders there are, but the action is not on the
+  default view — a discoverability cost, not a correctness one.
+- **The real-Stripe browser specs retry twice.** They are the only specs whose result
+  depends on a third-party iframe finishing a network load, and under a long full run that
+  load intermittently exceeds a minute. The retry is scoped to those three specs and to
+  that cause; every observed failure was the card inputs never mounting, never a wrong
+  amount, a second intent or a changed reservation state.
 - **Accepting a partial offer is paying.** There is no separate accept transition, so a
   partial offer left unpaid simply expires like any other. The brief's rule that accepting
   completes the original request is implemented as: a completed payment marks the queue

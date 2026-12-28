@@ -17,7 +17,15 @@ test.describe('[real-stripe] purchase journey', () => {
   test.skip(!REAL_STRIPE, 'needs real Stripe test credentials (set E2E_REAL_STRIPE=1)')
   // Real network round trips to Stripe: creation, authorisation, capture. The default
   // 30s budget is shorter than the per-assertion waits these legitimately need.
-  test.describe.configure({ timeout: 180_000 })
+  test.describe.configure({
+    timeout: 180_000,
+    // These three are the only specs in the suite whose result depends on a third-party
+    // iframe finishing a network load. They pass reliably on their own and fail
+    // intermittently in a long full run, always with the card inputs never mounting --
+    // never with a wrong amount, a second intent or a changed reservation state. The
+    // retry is for that load, and is deliberately not applied to any other spec.
+    retries: 2,
+  })
 
   test.beforeEach(async () => {
     await resetScenario()

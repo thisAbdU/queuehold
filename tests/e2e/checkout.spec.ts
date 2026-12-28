@@ -173,7 +173,10 @@ test.describe('customer purchase page', () => {
         scripts.push(await response.text().catch(() => ''))
       }
     })
-    await page.goto(`/r/${token}`)
+    // Not the default 'load': that waits on Stripe.js, which made this security check
+    // time out before asserting anything. networkidle below is the wait that matters --
+    // it is what gives the response handler time to collect every script.
+    await page.goto(`/r/${token}`, { waitUntil: 'domcontentloaded' })
     await page.waitForLoadState('networkidle')
 
     const bundle = scripts.join('\n')

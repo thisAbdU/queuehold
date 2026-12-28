@@ -1480,3 +1480,40 @@ Found while chasing an intermittent failure in exactly those assertions. The fai
 not reproduced since (recorded in `docs/TEST-RESULTS.md` rather than claimed as fixed), but
 the coupling was real whether or not it was the cause, and the scoped versions say what they
 actually mean.
+
+### T-7 · Two copies of the table reset order
+
+The Vitest helpers and the Playwright helpers each kept their own list of tables to clear
+between tests. Adding `reservation_units` and `refunds` meant updating two places; one was
+updated. Every Playwright spec then failed in `beforeEach`:
+
+```
+error: update or delete on table "reservations" violates foreign key constraint
+       "reservation_units_reservation_id_fkey" on table "reservation_units"
+```
+
+Seventeen failures from one stale array. The foreign keys are `ON DELETE RESTRICT`, so the
+duplication failed loudly rather than quietly deleting the wrong thing — but it still sat
+undetected until the browser suite was run, which was two phases later.
+
+`tests/db/helpers.ts` now exports `RESET_ORDER` and `RESET_SEQUENCES`, and the Playwright
+support file imports them. The fix is not remembering to update both; it is that there is
+no longer a second one.
+
+### T-8 · A sign-in helper that raced the data it did not wait for
+
+`signIn()` finished by waiting for a button labelled *"Restock 3 jackets"*. The stock cap
+added in Phase 9 changes that label to *"Stocked"* once the dashboard knows the cap is
+reached — so for any spec that restocked **before** signing in, the helper passed or failed
+on whether the first read had landed yet. Two specs failed, three with identical setup
+passed, in the same run.
+
+The label was never a sign-in signal; it was a stock-level signal that happened to read
+correctly before data arrived. It now waits for the Sign out button and for the Reservations
+panel, which renders only once loading is done — one signal for "signed in" and one for
+"the data is here", neither of which depends on how much stock exists.
+
+Worth noting what let this sit: the stock-cap change shipped in Phase 9, and nothing ran the
+browser suite between then and Phase 13. A test that is never executed is not a test, and
+the environment problem that stopped it running was treated as an inconvenience rather than
+as the thing hiding two real defects.

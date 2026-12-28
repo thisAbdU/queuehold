@@ -1394,6 +1394,100 @@ re-confirmed live.
   accept/pass controls and the refund button are not yet on the public demo.
 - **Playwright still has not run**, here or against the deployment.
 
+## Phase 13 — the browser suite, finally run
+
+Phase 11 and 12 both recorded Playwright as *not run*, because
+`public.ecr.aws/supabase/postgrest:v17.2` would not pull on this machine. The tag does not
+exist upstream; `v13.0.7` was already in the local image cache and was tagged as `v17.2` so
+the CLI stops trying to fetch it. That is a local workaround to a broken upstream tag, not a
+change to the project, and it is recorded here because it is the only reason these numbers
+exist.
+
+With the full stack up — PostgREST, the Edge Functions, Vite and a real PostgreSQL — the
+suite ran for the first time since the multi-quantity work.
+
+### It was broken, in two ways I had introduced
+
+```
+17 failed
+  error: update or delete on table "reservations" violates foreign key constraint
+         "reservation_units_reservation_id_fkey" on table "reservation_units"
+    at tests/e2e/support.ts:45
+```
+
+The Playwright suite kept **its own copy** of the table reset order. `tests/db/helpers.ts`
+was updated for `reservation_units` and `refunds`; `tests/e2e/support.ts` was not, so every
+spec failed in `beforeEach`. Recorded as T-7. Both now import one exported list.
+
+With that fixed, two more:
+
+```
+✘ counts down each live reservation from thirty minutes
+    → the spec took the LAST cell of the row as "Time left";
+      the Refund column now sits after it
+
+✘ hides purchase links behind a reveal / records every allocation in the activity log
+    → signIn() waited for a button labelled "Restock 3 jackets", which becomes
+      "Stocked" once data loads and the stock cap is reached
+```
+
+The second is the more interesting one, recorded as T-8: sign-in passed or failed on
+whether the first read had landed yet. It was a race introduced by the stock-cap button in
+Phase 9, and nothing had run the browser suite since.
+
+### Results
+
+```
+$ npx playwright test
+  4 skipped
+  28 passed (1.1m)
+
+$ E2E_REAL_STRIPE=1 npx playwright test tests/e2e/payment.spec.ts
+  3 passed (28.9s)
+
+$ E2E_REAL_STRIPE=1 npx playwright test tests/e2e/quantity.spec.ts -g "passing releases"
+  1 passed (4.1s)
+```
+
+### New browser coverage for the new surfaces
+
+`tests/e2e/quantity.spec.ts`, nine specs, closing the gap Phase 11 recorded as unfinished.
+
+| area | evidence |
+|---|---|
+| Quantity selector | 1, 2 and 3 offered; the total re-prices from $189.00 to $567.00 as it changes |
+| Joining | A new person lands at position 51 with the quantity they chose, confirmed in the database |
+| Validation | A crafted request for 9 is refused `400 invalid_quantity` — the selector is a convenience, the database is the rule |
+| Partial offer | The page says *"We can only offer 2 of 3"*, prices two jackets at $378.00, and shows both Accept and Pass |
+| Accepting | Reveals the payment form and moves **nothing**: the reservation is still `HELD` with `declined_at` null |
+| Full offer | No Pass control at all |
+| Passing *(gated)* | Through the real `admin-restock` path with real PaymentIntents: reservation `EXPIRED`, two jackets `AVAILABLE`, the queue head back to `WAITING` with `passed_round` set |
+| Dashboard | Offered against requested, with the partial-offer marker |
+| Refund action | Absent while nothing is paid for; present once an order is sold, picked up over Realtime without a reload |
+
+Passing is gated on `E2E_REAL_STRIPE` because it cancels an authorisation. With a synthetic
+PaymentIntent Stripe rejects the cancel and the reservation is quarantined — correct
+behaviour, and the reason a fake intent cannot stand in here.
+
+### Two honest notes on the suite itself
+
+**A security spec was failing without asserting anything.** *"never ships a secret key or a
+service role key to the browser"* timed out in `page.goto` waiting for `load`, which waits
+on Stripe.js. It fails closed, so nothing was hidden, but the check never executed. It now
+navigates on `domcontentloaded` and keeps the `networkidle` wait that actually matters for
+collecting scripts. No key was ever found in the bundle.
+
+**The three real-Stripe journey specs retry twice.** They are the only specs whose result
+depends on a third-party iframe finishing a network load, and in a long full run that load
+intermittently passed a minute. Every observed failure was *"Stripe card input frame never
+appeared"* — never a wrong amount, a second PaymentIntent, or a changed reservation state.
+The retry is scoped to that describe block and to that cause; no other spec retries.
+
+### Still not done
+
+- **The browser bundle has not been redeployed to Vercel.** The hosted database and Edge
+  Functions carry the new features; the public demo still serves the previous build.
+
 ## Not yet run
 
 Still **not** claimed to pass anywhere:
