@@ -231,7 +231,7 @@ is server-side and admin-only, and the tests assert the 1800-second default.
 npm run verify         # lint + typecheck + integration tests
 npm run lint           # ESLint
 npm run typecheck      # TypeScript, strict
-npm test               # 170 integration tests against real local PostgreSQL
+npm test               # 172 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only
 npm run test:stripe    # payments, webhooks, recovery, worker
 npx playwright test    # 28 browser tests (+4 gated on real Stripe)
