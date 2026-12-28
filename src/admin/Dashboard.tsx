@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { Alert, Button, Spinner } from '../components/ui'
 import { ApiError, restock } from '../lib/api'
@@ -22,29 +22,47 @@ export function Dashboard({ session }: { session: Session }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  // Identifies the restock being attempted, not the attempt. Kept while an attempt is
+  // unresolved so that pressing again after a dropped connection is recognised as a retry
+  // of the same intent; cleared once the server has answered.
+  const requestId = useRef<string | null>(null)
 
   const metrics = metricsOf(data)
+  // A courtesy, not the guarantee: the database refuses the restock either way.
+  const atCap = !!data.product && metrics.total >= data.product.max_units
 
   async function handleRestock() {
     if (!data.product) return
     setBusy(true)
     setNotice(null)
     setFailure(null)
+    requestId.current ??= crypto.randomUUID()
     try {
-      const result = await restock(session.access_token, data.product.id, 3)
+      const result = await restock(session.access_token, data.product.id, 3, requestId.current)
+      requestId.current = null
       setNotice(
         `Restocked ${result.restocked}. ${result.allocated} offered to the queue, ` +
           `${result.armed.filter((a) => a.status === 'armed').length} links armed.`,
       )
       await refresh()
     } catch (e) {
-      setFailure(
-        e instanceof ApiError
-          ? `Restock failed: ${e.code} (HTTP ${e.status})`
-          : e instanceof Error
-            ? e.message
-            : String(e),
-      )
+      if (e instanceof ApiError && e.code === 'already_applied') {
+        // The earlier attempt did reach the database; only its answer was lost.
+        requestId.current = null
+        setNotice('That restock had already been applied. The first request reached the server.')
+        await refresh()
+      } else {
+        setFailure(
+          e instanceof ApiError && e.code === 'stock_cap_reached'
+            ? `All ${data.product?.max_units} jackets are already in the system. ` +
+              'The database refused the restock.'
+            : e instanceof ApiError
+            ? `Restock failed: ${e.code} (HTTP ${e.status})`
+            : e instanceof Error
+              ? e.message
+              : String(e),
+        )
+      }
     } finally {
       setBusy(false)
     }
@@ -93,12 +111,15 @@ export function Dashboard({ session }: { session: Session }) {
           <div>
             <h2 className="text-sm font-semibold text-ink-800">Restock</h2>
             <p className="mt-0.5 text-[12px] text-ink-500">
-              Adds three jackets and offers them to the first three eligible customers in FIFO
-              order, creating one PaymentIntent per reservation.
+              {atCap
+                ? `All ${data.product?.max_units} jackets are in the system. The database refuses a ` +
+                  'fourth, so this cannot be clicked into overselling.'
+                : 'Adds three jackets and offers them to the first three eligible customers in FIFO ' +
+                  'order, creating one PaymentIntent per reservation.'}
             </p>
           </div>
-          <Button onClick={() => void handleRestock()} disabled={busy || !data.product}>
-            {busy ? <Spinner label="Restocking" /> : 'Restock 3 jackets'}
+          <Button onClick={() => void handleRestock()} disabled={busy || !data.product || atCap}>
+            {busy ? <Spinner label="Restocking" /> : atCap ? 'Stocked' : 'Restock 3 jackets'}
           </Button>
         </div>
 

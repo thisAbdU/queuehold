@@ -43,14 +43,20 @@ export function requestCapture(
   return call('pay', { method: 'POST', body: JSON.stringify({ token }) })
 }
 
+/**
+ * `requestId` identifies the administrator's intent rather than this attempt. Resending it
+ * after a dropped connection lets the server recognise a retry; a fresh restock gets a
+ * fresh id.
+ */
 export function restock(
   accessToken: string,
   productId: string,
   quantity: number,
+  requestId: string,
 ): Promise<{ restocked: number; allocated: number; armed: { reservation_id: string; status: string }[] }> {
   return call('admin-restock', {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}` },
-    body: JSON.stringify({ product_id: productId, quantity }),
+    body: JSON.stringify({ product_id: productId, quantity, request_id: requestId }),
   })
 }

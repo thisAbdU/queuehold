@@ -171,6 +171,11 @@ describe('FIFO allocation', () => {
     })
 
     it('serialises concurrent restocks without double-assigning a jacket', async () => {
+      // Ten restocks need headroom for ten jackets. The ceiling is product configuration,
+      // server-side, exactly like the TTL -- raising it here is not weakening the test,
+      // it is the scenario saying ten jackets arrived instead of three.
+      await db.query('update public.products set max_units = 10 where id = $1', [PRODUCT_ID])
+
       const results = await withClients(10, (clients) =>
         Promise.all(
           clients.map((c) =>
@@ -191,6 +196,112 @@ describe('FIFO allocation', () => {
         'select serial from public.inventory_units order by serial',
       )
       expect(new Set(serials.map((s) => s.serial)).size).toBe(10)
+    })
+
+    it('refuses a restock that would take the product past its ceiling', async () => {
+      const first = await restock(db, 3)
+      expect(first).toHaveLength(3)
+
+      // The scenario is three jackets. A second click is not three more jackets.
+      await expect(restock(db, 3)).rejects.toMatchObject({ code: 'QH001' })
+
+      expect(await inventoryCounts(db)).toEqual({ HELD: 3 })
+      const live = await one<{ n: string }>(
+        db,
+        `select count(*) as n from public.reservations
+          where state in ('CREATING','HELD','CAPTURING','CLOSING')`,
+      )
+      expect(Number(live.n)).toBe(3)
+    })
+
+    it('two simultaneous restocks of three produce three jackets, not six', async () => {
+      // The count inside restock_inventory is only trustworthy because the function holds
+      // the product row lock while it reads. Separate connections, so the loser genuinely
+      // blocks and re-reads rather than sharing a transaction with the winner.
+      const outcomes = await withClients(2, (clients) =>
+        Promise.allSettled(
+          clients.map((c) =>
+            c.query('select * from public.restock_inventory($1, $2)', [PRODUCT_ID, 3]),
+          ),
+        ),
+      )
+
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1)
+      const rejected = outcomes.filter((o) => o.status === 'rejected')
+      expect(rejected).toHaveLength(1)
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: 'QH001' })
+
+      const units = await one<{ n: string }>(
+        db,
+        'select count(*) as n from public.inventory_units where product_id = $1',
+        [PRODUCT_ID],
+      )
+      expect(Number(units.n)).toBe(3)
+    })
+
+    it('refuses a restock request that has already been applied', async () => {
+      // Room for two restocks, so what refuses below is the replay check and not the cap.
+      await db.query('update public.products set max_units = 6 where id = $1', [PRODUCT_ID])
+
+      const first = await rows<Allocation>(
+        db,
+        'select * from public.restock_inventory(p_product_id => $1, p_quantity => $2, p_request_id => $3)',
+        [PRODUCT_ID, 3, 'press-1'],
+      )
+      expect(first).toHaveLength(3)
+
+      // The administrator's connection dropped before the answer came back. The work had
+      // already committed, so pressing again must not be a second restock.
+      await expect(
+        db.query(
+          'select * from public.restock_inventory(p_product_id => $1, p_quantity => $2, p_request_id => $3)',
+          [PRODUCT_ID, 3, 'press-1'],
+        ),
+      ).rejects.toMatchObject({ code: 'QH002' })
+
+      // A genuinely new restock still goes through.
+      const second = await rows<Allocation>(
+        db,
+        'select * from public.restock_inventory(p_product_id => $1, p_quantity => $2, p_request_id => $3)',
+        [PRODUCT_ID, 3, 'press-2'],
+      )
+      expect(second).toHaveLength(3)
+
+      const units = await one<{ n: string }>(
+        db,
+        'select count(*) as n from public.inventory_units where product_id = $1',
+        [PRODUCT_ID],
+      )
+      expect(Number(units.n)).toBe(6)
+    })
+
+    it('applies one restock when the same request arrives twice at once', async () => {
+      await db.query('update public.products set max_units = 6 where id = $1', [PRODUCT_ID])
+
+      // Separate connections, so the loser really blocks on the product lock and re-reads
+      // after the winner commits rather than sharing its snapshot.
+      const outcomes = await withClients(2, (clients) =>
+        Promise.allSettled(
+          clients.map((c) =>
+            c.query(
+              'select * from public.restock_inventory(p_product_id => $1, p_quantity => $2, p_request_id => $3)',
+              [PRODUCT_ID, 3, 'double-press'],
+            ),
+          ),
+        ),
+      )
+
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1)
+      const rejected = outcomes.filter((o) => o.status === 'rejected')
+      expect(rejected).toHaveLength(1)
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: 'QH002' })
+
+      const units = await one<{ n: string }>(
+        db,
+        'select count(*) as n from public.inventory_units where product_id = $1',
+        [PRODUCT_ID],
+      )
+      expect(Number(units.n)).toBe(3)
     })
 
     it('a second allocator finds nothing once the first has committed', async () => {
