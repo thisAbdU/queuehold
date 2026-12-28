@@ -4,6 +4,7 @@ import {
   captureReservation,
   expireReservation,
   reallocate,
+  settleRefund,
 } from './orchestration.ts'
 import type { PaymentProvider } from './provider.ts'
 import { handleStripeEvent, type StripeEventLike } from './webhook.ts'
@@ -13,6 +14,7 @@ import {
   type ExpiryClaim,
   type Logger,
   type RecoveryTask,
+  type RefundClaim,
   type StoredStripeEvent,
 } from './types.ts'
 
@@ -21,6 +23,7 @@ export interface WorkerConfig extends NotifyConfig {
   expiryLimit?: number | undefined
   recoveryLimit?: number | undefined
   eventLimit?: number | undefined
+  refundLimit?: number | undefined
   /** How long an event may sit unfinished before a worker reclaims it. */
   eventMinAgeSeconds?: number | undefined
 }
@@ -29,6 +32,7 @@ export interface WorkerSummary {
   expirations: { claimed: number; expired: number; sold: number; pending: number; quarantined: number }
   recovery: { armed: number; captured: number; cancelled: number; skipped: number }
   events: { replayed: number; abandoned: number }
+  refunds: { released: number; pending: number; failed: number }
   reallocated: number
   operationsClosed: number
   notifications: { simulated: number; sent: number; failed: number }
@@ -40,6 +44,7 @@ function emptySummary(): WorkerSummary {
     expirations: { claimed: 0, expired: 0, sold: 0, pending: 0, quarantined: 0 },
     recovery: { armed: 0, captured: 0, cancelled: 0, skipped: 0 },
     events: { replayed: 0, abandoned: 0 },
+    refunds: { released: 0, pending: 0, failed: 0 },
     reallocated: 0,
     operationsClosed: 0,
     notifications: { simulated: 0, sent: 0, failed: 0 },
@@ -168,6 +173,32 @@ export async function runWorker(
       }
     }
     summary.events.abandoned = await db.scalar<number>('flag_abandoned_events', {})
+  })
+
+  // 3b. Refunds whose Stripe outcome was never confirmed. Leased the same way, replayed
+  //     under the same key, and releasing nothing until Stripe says succeeded.
+  await stage('refunds', async () => {
+    const claims = await db.call<RefundClaim>('claim_pending_refunds', {
+      p_limit: config.refundLimit ?? 25,
+    })
+    for (const claim of claims) {
+      if (!claim.refund_id) continue
+      const outcome = await settleRefund(
+        db,
+        provider,
+        {
+          refundId: claim.refund_id,
+          paymentIntentId: claim.payment_intent_id,
+          idempotencyKey: claim.idempotency_key,
+          amountMinor: claim.amount_minor,
+        },
+        claim.reservation_id,
+        log,
+      )
+      if (outcome.status === 'released') summary.refunds.released += 1
+      else if (outcome.status === 'failed' || outcome.status === 'needs_review') summary.refunds.failed += 1
+      else summary.refunds.pending += 1
+    }
   })
 
   // 4. Jackets confirmed released go to the next people in line, with links armed.

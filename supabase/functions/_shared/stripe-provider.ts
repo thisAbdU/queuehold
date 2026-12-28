@@ -6,6 +6,8 @@ import {
   type IntentStatus,
   type PaymentIntentView,
   type PaymentProvider,
+  type RefundStatus,
+  type RefundView,
 } from './provider.ts'
 
 /**
@@ -140,6 +142,34 @@ export class StripePaymentProvider implements PaymentProvider {
       return view(intent)
     } catch (e) {
       rethrow(e, 'captureIntent')
+    }
+  }
+
+  async refundIntent(
+    paymentIntentId: string,
+    args: { idempotencyKey: string; amountMinor: number },
+  ): Promise<RefundView> {
+    try {
+      const refund = await this.stripe.refunds.create(
+        { payment_intent: paymentIntentId, amount: args.amountMinor },
+        { idempotencyKey: args.idempotencyKey },
+      )
+      return {
+        id: refund.id,
+        // 'requires_action' is a real Stripe status and is not a success. Anything we do
+        // not recognise as settled is pending, which releases nothing.
+        status: (['succeeded', 'failed', 'canceled'].includes(refund.status ?? '')
+          ? refund.status
+          : 'pending') as RefundStatus,
+        amountMinor: refund.amount,
+        currency: refund.currency,
+        paymentIntentId:
+          typeof refund.payment_intent === 'string'
+            ? refund.payment_intent
+            : (refund.payment_intent?.id ?? null),
+      }
+    } catch (e) {
+      rethrow(e, 'refundIntent')
     }
   }
 

@@ -36,7 +36,26 @@ export interface Allocation extends ArmSpec {
   purchase_token: string
   customer_email: string
   customer_name: string
-  inventory_unit_id: string
+  /** Jackets actually offered. Less than quantity_requested means a partial offer. */
+  quantity: number
+  quantity_requested: number
+}
+
+export interface RefundClaim {
+  outcome:
+    | 'claimed'
+    | 'not_found'
+    | 'not_sold'
+    | 'not_captured'
+    | 'exceeds_quantity'
+    | 'exceeds_refundable'
+  refund_id: string | null
+  reservation_id: string
+  payment_intent_id: string | null
+  idempotency_key: string | null
+  amount_minor: number | null
+  currency: string | null
+  quantity: number | null
 }
 
 /** A unit of interrupted work handed out by claim_recovery_tasks. */
@@ -76,7 +95,15 @@ export interface CaptureClaim {
 }
 
 export interface ExpiryClaim {
-  outcome: 'claimed' | 'already_claimed' | 'already_expired' | 'not_expirable' | 'not_due' | 'not_found'
+  outcome:
+    | 'claimed'
+    | 'already_claimed'
+    | 'already_expired'
+    | 'not_expirable'
+    | 'not_due'
+    | 'not_found'
+    /** claim_offer_decline only: a full offer cannot be passed, only taken or left. */
+    | 'not_partial'
   reservation_id: string
   payment_intent_id: string | null
   idempotency_key: string | null
@@ -106,6 +133,10 @@ export interface PublicReservation {
   effective_state: ReservationState
   product_name: string
   product_blurb: string
+  /** Offered. Less than quantity_requested means this is a partial offer. */
+  quantity: number
+  quantity_requested: number
+  unit_amount_minor: number
   amount_minor: number
   currency: string
   expires_at: string | null

@@ -15,6 +15,7 @@ import {
   type ExpiryClaim,
   type Logger,
   type PaymentResolution,
+  type RefundClaim,
 } from './types.ts'
 
 /**
@@ -352,6 +353,27 @@ export async function expireReservation(
       break
   }
 
+  return cancelAndFinalize(db, provider, reservationId, claim, log)
+}
+
+/**
+ * Cancel the authorisation and release, shared by expiry and by a customer passing.
+ *
+ * Everything that keeps a release safe lives here and is therefore identical on both
+ * paths: a definite rejection is interrogated rather than believed, a capture that won
+ * anyway is honoured, and an ambiguous cancellation leaves the jackets in CLOSING and
+ * retries instead of freeing them.
+ *
+ * `finalize_cancellation` decides what the ending means -- MISSED and a new round for an
+ * expiry, back to WAITING at the original position for a pass -- from `declined_at`.
+ */
+async function cancelAndFinalize(
+  db: Db,
+  provider: PaymentProvider,
+  reservationId: string,
+  claim: ExpiryClaim,
+  log: Logger,
+): Promise<ExpiryOutcome> {
   const intentId = claim.payment_intent_id
   const idempotencyKey = claim.idempotency_key ?? `cancel:${reservationId}`
 
@@ -421,6 +443,167 @@ export async function expireReservation(
     p_detail: null,
   })
   return { reservationId, status: result === 'expired' ? 'expired' : 'quarantined', detail: result }
+}
+
+export interface DeclineOutcome {
+  reservationId: string
+  status: 'declined' | 'not_declinable' | 'not_partial' | 'expired' | 'pending_reconciliation' | 'quarantined' | 'not_found'
+  detail?: string | undefined
+}
+
+/**
+ * The customer passes on a partial offer.
+ *
+ * Deliberately the expiry path with a different claim in front of it: claim under the row
+ * lock, cancel the authorisation, release only on Stripe's confirmation. Nothing about
+ * "ambiguity never releases inventory" is re-implemented here, because none of it is
+ * re-implemented at all -- cancelAndFinalize is the same code expiry runs.
+ */
+export async function declineOffer(
+  db: Db,
+  provider: PaymentProvider,
+  reservationId: string,
+  log: Logger = noopLogger,
+): Promise<DeclineOutcome> {
+  const [claim] = await db.call<ExpiryClaim>('claim_offer_decline', {
+    p_reservation_id: reservationId,
+  })
+  if (!claim) return { reservationId, status: 'not_found' }
+
+  switch (claim.outcome) {
+    case 'not_found':
+      return { reservationId, status: 'not_found' }
+    case 'not_partial':
+      return { reservationId, status: 'not_partial' }
+    case 'not_due':
+      // Past the deadline: expiry owns this reservation, not the customer.
+      return { reservationId, status: 'expired' }
+    case 'already_expired':
+      return { reservationId, status: 'declined', detail: 'already_expired' }
+    case 'not_expirable':
+      return { reservationId, status: 'not_declinable', detail: claim.outcome }
+    case 'claimed':
+    case 'already_claimed':
+      break
+  }
+
+  const outcome = await cancelAndFinalize(db, provider, reservationId, claim, log)
+  if (outcome.status === 'expired') {
+    log('offer.declined', { reservation_id: reservationId })
+    return { reservationId, status: 'declined', detail: outcome.detail }
+  }
+  return { reservationId, status: outcome.status as DeclineOutcome['status'], detail: outcome.detail }
+}
+
+export interface RefundOutcome {
+  reservationId: string
+  refundId?: string | undefined
+  status: 'released' | 'pending' | 'failed' | 'refused' | 'pending_reconciliation' | 'needs_review' | 'not_found'
+  detail?: string | undefined
+}
+
+/**
+ * Refund whole jackets from a paid order and put them back on the shelf.
+ *
+ * claim -> Stripe -> finalise, like everything else. The claim decides what is refundable
+ * under the reservation row lock, so two administrators pressing Refund at the same
+ * instant cannot both succeed. Inventory moves only inside finalize_refund, and only for
+ * a Stripe `succeeded`.
+ */
+export async function refundReservation(
+  db: Db,
+  provider: PaymentProvider,
+  reservationId: string,
+  quantity = 1,
+  actor = 'admin',
+  log: Logger = noopLogger,
+): Promise<RefundOutcome> {
+  const [claim] = await db.call<RefundClaim>('claim_refund', {
+    p_reservation_id: reservationId,
+    p_quantity: quantity,
+    p_actor: actor,
+  })
+  if (!claim) return { reservationId, status: 'not_found' }
+  if (claim.outcome !== 'claimed') {
+    return {
+      reservationId,
+      status: claim.outcome === 'not_found' ? 'not_found' : 'refused',
+      detail: claim.outcome,
+    }
+  }
+
+  const refundId = claim.refund_id!
+  return settleRefund(
+    db,
+    provider,
+    { refundId, paymentIntentId: claim.payment_intent_id, idempotencyKey: claim.idempotency_key, amountMinor: claim.amount_minor },
+    reservationId,
+    log,
+  )
+}
+
+/** The Stripe call plus tx 2, shared by the admin path and the worker's retry stage. */
+export async function settleRefund(
+  db: Db,
+  provider: PaymentProvider,
+  task: {
+    refundId: string
+    paymentIntentId: string | null
+    idempotencyKey: string | null
+    amountMinor: number | null
+  },
+  reservationId: string,
+  log: Logger = noopLogger,
+): Promise<RefundOutcome> {
+  if (!task.paymentIntentId || !task.idempotencyKey || !task.amountMinor) {
+    return { reservationId, refundId: task.refundId, status: 'refused', detail: 'incomplete_claim' }
+  }
+
+  let refund
+  try {
+    refund = await provider.refundIntent(task.paymentIntentId, {
+      idempotencyKey: task.idempotencyKey,
+      amountMinor: task.amountMinor,
+    })
+  } catch (error) {
+    if (error instanceof ProviderDefiniteError) {
+      await db.scalar('finalize_refund', { p_refund_id: task.refundId, p_status: 'failed' })
+      log('refund.failed', { refund_id: task.refundId, code: error.code })
+      return { reservationId, refundId: task.refundId, status: 'failed', detail: error.code }
+    }
+    // Unknown: the refund may exist at Stripe. Release nothing, replay the same key.
+    const deferred = await db.scalar<string>('defer_refund', {
+      p_refund_id: task.refundId,
+      p_error: error instanceof Error ? error.message : String(error),
+    })
+    log('refund.ambiguous', { refund_id: task.refundId })
+    return {
+      reservationId,
+      refundId: task.refundId,
+      status: deferred === 'exhausted' ? 'needs_review' : 'pending_reconciliation',
+      detail: 'refund_outcome_unknown',
+    }
+  }
+
+  const result = await db.scalar<string>('finalize_refund', {
+    p_refund_id: task.refundId,
+    p_status: refund.status,
+    p_stripe_refund_id: refund.id,
+  })
+
+  if (result === 'released' || result === 'already_released') {
+    return { reservationId, refundId: task.refundId, status: 'released', detail: result }
+  }
+  if (result === 'needs_review') {
+    log('ALERT.refund_needs_review', { refund_id: task.refundId })
+    return { reservationId, refundId: task.refundId, status: 'needs_review', detail: result }
+  }
+  return {
+    reservationId,
+    refundId: task.refundId,
+    status: result === 'failed' || result === 'canceled' ? 'failed' : 'pending',
+    detail: result,
+  }
 }
 
 /** Offers every released jacket to the next eligible person and arms their links. */

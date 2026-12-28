@@ -52,6 +52,16 @@ export class ProviderAmbiguousError extends Error {
   }
 }
 
+export type RefundStatus = 'pending' | 'succeeded' | 'failed' | 'canceled'
+
+export interface RefundView {
+  id: string
+  status: RefundStatus
+  amountMinor: number
+  currency: string
+  paymentIntentId: string | null
+}
+
 export interface CreateIntentArgs {
   amountMinor: number
   currency: string
@@ -67,6 +77,11 @@ export interface PaymentProvider {
   findIntentByReservation(reservationId: string): Promise<PaymentIntentView | null>
   captureIntent(id: string, args: { idempotencyKey: string; amountMinor: number }): Promise<PaymentIntentView>
   cancelIntent(id: string, args: { idempotencyKey: string }): Promise<PaymentIntentView>
+  /** Partial refund of a captured intent. amountMinor is always a whole number of jackets. */
+  refundIntent(
+    paymentIntentId: string,
+    args: { idempotencyKey: string; amountMinor: number },
+  ): Promise<RefundView>
 }
 
 /** How a Stripe intent status maps onto our payments.status enum. */

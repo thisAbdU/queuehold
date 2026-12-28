@@ -17,6 +17,8 @@ export interface StripeEventLike {
       currency?: string
       status?: string
       last_payment_error?: { code?: string; message?: string } | null
+      /** refund objects carry the intent they belong to. */
+      payment_intent?: string | { id: string } | null
     }
   }
 }
@@ -83,8 +85,14 @@ export async function handleStripeEvent(
   }
 
   const object = event.data.object
-  const isPaymentIntent = object.object === 'payment_intent'
-  const intentId = isPaymentIntent ? object.id : null
+  const isRefund = object.object === 'refund'
+  // A refund names the intent it refunds; a payment_intent event IS the intent. Either
+  // way the id below is resolved against our own payments table, never trusted as given.
+  const intentId = isRefund
+    ? (typeof object.payment_intent === 'string' ? object.payment_intent : (object.payment_intent?.id ?? null))
+    : object.object === 'payment_intent'
+      ? object.id
+      : null
 
   const claim = await db.scalar<string>('claim_stripe_event', {
     p_event_id: event.id,
@@ -113,6 +121,19 @@ export async function handleStripeEvent(
       return { status: 'ignored', detail: 'unknown_payment_intent' }
     }
 
+    // Refund amounts are a fraction of the order by design, so the whole-order amount
+    // check below does not apply to them. finalize_refund bounds them instead, against
+    // the captured total and the jackets the reservation still holds.
+    if (isRefund) {
+      const outcome = await applyRefund(db, event, intentId, log)
+      await db.scalar('mark_stripe_event', {
+        p_event_id: event.id,
+        p_status: outcome.status === 'ignored' ? 'ignored' : 'processed',
+        p_error: outcome.status === 'quarantined' ? (outcome.detail ?? null) : null,
+      })
+      return outcome
+    }
+
     // Financial authority is our price, not the event's.
     if (object.amount !== undefined && object.amount !== resolved.amount_minor) {
       return quarantine(db, event, resolved, 'webhook_amount_mismatch', log)
@@ -137,6 +158,47 @@ export async function handleStripeEvent(
     })
     throw error
   }
+}
+
+/**
+ * Refund events, ours and the dashboard's alike.
+ *
+ * record_external_refund is the single entry point: it recognises a refund we already
+ * know by its Stripe id, adopts one we issued but had not yet learned the id of, and
+ * records a genuinely external one. Inventory moves only inside finalize_refund, only on
+ * `succeeded`, and only once -- so twenty deliveries of the same event release one jacket.
+ */
+async function applyRefund(
+  db: Db,
+  event: StripeEventLike,
+  intentId: string,
+  log: Logger,
+): Promise<WebhookOutcome> {
+  const object = event.data.object
+  if (typeof object.amount !== 'number') {
+    log('ALERT.refund_event_without_amount', { event_id: event.id })
+    return { status: 'quarantined', detail: 'refund_without_amount' }
+  }
+
+  const result = await db.scalar<string>('record_external_refund', {
+    p_payment_intent_id: intentId,
+    p_stripe_refund_id: object.id,
+    p_amount_minor: object.amount,
+    // Anything Stripe has not settled releases nothing.
+    p_status: ['succeeded', 'failed', 'canceled'].includes(object.status ?? '')
+      ? object.status
+      : 'pending',
+    p_event_id: event.id,
+  })
+
+  if (result === 'needs_review') {
+    log('ALERT.refund_needs_reconciliation', { event_id: event.id, refund_id: object.id })
+    return { status: 'quarantined', detail: 'refund_needs_reconciliation' }
+  }
+  if (result === 'unknown_payment_intent') {
+    return { status: 'ignored', detail: result }
+  }
+  return { status: 'processed', detail: `refund:${result}` }
 }
 
 async function quarantine(
@@ -239,6 +301,9 @@ async function apply(
       return { status: 'processed', detail: 'canceled' }
     }
 
+    // charge.refunded is deliberately not acted on: it reports a running total rather
+    // than one refund, so it cannot be made idempotent per refund. The refund.* events
+    // above carry the refund id we key on, and they are what move inventory.
     default:
       return { status: 'ignored', detail: event.type }
   }
