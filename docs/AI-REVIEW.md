@@ -12,18 +12,30 @@ implementation, investigating issues and evaluating the results against the proj
 - **AI self-review** — identified by Claude Code through review of AI-generated code.
 - **AI-assisted testing** — surfaced by an automated test, the toolchain or an integration check.
 - **Human review** — identified by me, Abdulfetah, through direct review of the code or application behavior.
+- **Reviewer question** — raised as a question by the assessing team during the second-round
+  technical review, then reproduced, diagnosed and corrected by me.
 
-I identified three specific human-review findings:
+I identified four specific human-review findings:
 
 | ID | Finding | Development phase |
 |---|---|---|
 | HR-1 | Reservation countdown affected by mid-session device clock changes | Phase 4 |
 | HR-2 (REV-7) | Notification claim did not prevent duplicate delivery | Phase 7 |
 | HR-3 (REV-8) | Rate-limit key grouped distinct clients behind the same proxy | Phase 7 |
+| HR-4 | Restocking twice put six jackets in a system that promises three | Phase 9 |
 
 The original REV-7 and REV-8 identifiers are retained alongside HR-2 and HR-3 for
 traceability to the existing review and test records. Other findings retain their recorded
 discovery method or review identifier.
+
+Two further defects were found after the assessment was submitted, from questions put to me
+during the second-round technical review. They are recorded under their own attribution
+rather than as my own findings:
+
+| ID | Finding | Prompted by |
+|---|---|---|
+| RQ-1 | A capture retried after a definite failure could never succeed | *"What does Stripe answer the second time, and does he get the jacket?"* |
+| RQ-2 | Restock had no way to tell a retry from a second request | *"My internet drops before the answer comes back, and I press it again."* |
 
 ---
 
@@ -1015,6 +1027,197 @@ and testing.
 
 ---
 
+## Phase 9 — found by using the deployed application
+
+### HR-4 · Restocking twice put six jackets in a system that promises three
+
+**Severity:** medium (no overselling occurred; scenario fidelity and the legibility of the
+invariant) · **Found by:** **Abdulfetah, human review** · **Commit:** `fix: cap inventory at
+the product ceiling`
+
+**What I did.** Clicked *Restock 3 jackets* twice on the deployed dashboard, and asked
+whether six people holding links was correct.
+
+**What the database held.**
+
+```
+units:        6  (1 SOLD, 5 HELD)
+reservations: 6  (1 SOLD, 5 HELD)   — 6 distinct customers, 6 payments
+waitlist:     1 PURCHASED, 5 OFFERED (positions 2–6), 44 WAITING
+```
+
+**Nothing was oversold.** Every per-unit invariant held: one live reservation per jacket, one
+`payments` row per reservation, six distinct customers, and strict FIFO order down the queue.
+Six jackets had arrived, so six people were offered one. The engine was right.
+
+**It was still wrong.** The scenario is *three jackets came back* — a fixed quantity, not an
+amount that grows per click. And a reader checking "never more than three" against a screen
+showing six reservations reads it as the invariant breaking. A system whose central promise
+is a limit should not depend on nobody pressing the button twice.
+
+**The correction.** `products.max_units`, defaulting to 3, enforced inside
+`restock_inventory` in the same transaction that inserts the units, under the product row
+lock that function already takes. A second restock blocks on that lock, re-counts after the
+first commits, and is refused with `QH001`, which the Edge Function returns as HTTP 409
+`stock_cap_reached`. The dashboard disables the button at the ceiling and says why — a
+courtesy, not the guarantee.
+
+The ceiling is a column rather than a literal for the same reason the TTL is: receiving more
+stock is a real thing a shop does, and hard-coding 3 would misrepresent why the limit exists.
+Like the TTL it is server-side and admin-only; no request body can raise it.
+
+**The tests proving the correction.** Two in `tests/db/allocation.test.ts`: a second restock
+of three is refused and the product still holds exactly three jackets; and two simultaneous
+restocks of three, on separate connections, produce **three jackets, not six** — one caller
+wins, the other is refused with `QH001`. The second test is the one that matters, because
+the count inside the function is only trustworthy while the row lock is held.
+
+**What this says about the review process.** Every automated test restocked once, so no test
+could have found this. It took a person using the application the way a stranger would —
+which is also how the assessment will be read.
+
+---
+
+## Phase 10 — second-round technical review
+
+Two questions from the assessing team, each describing a sequence rather than naming a bug.
+Both turned out to be real. I have recorded them under their own attribution because I did
+not find them; I reproduced, diagnosed and corrected them.
+
+### RQ-1 · A capture retried after a definite failure could never succeed
+
+**Severity:** high (a customer with a valid card and time remaining cannot buy) ·
+**Found by:** **the assessing team's question**, reproduced and corrected by me ·
+**Commit:** `fix: rotate the capture idempotency key after a definite failure`
+
+**The question.** *"Someone's page asks your server to take the payment before his card is
+approved. A minute later he pays properly, with 20 minutes left. What does Stripe answer the
+second time, and does he get the jacket?"*
+
+**What I traced.** The first call is handled correctly. `claim_payment_capture` checks state
+and deadline — not whether the intent is capturable — so it claims, and Stripe rejects the
+capture with `payment_intent_unexpected_state`. `rethrow()` in `stripe-provider.ts` classifies
+a `StripeInvalidRequestError` as **definite**, and `release_capture_claim` hands the
+reservation back to `HELD` precisely so the customer can try again. That is the design
+working.
+
+The second call is where it breaks. `claim_payment_capture` re-claims and the capture goes to
+Stripe carrying `capture:<reservation_id>` — **the same key the failed attempt used.** Stripe
+saves the status code and body of the first response for a key and replays it on reuse,
+errors included. So the legitimate capture is answered with the earlier failure, and so is
+every attempt after it, until the hold lapses and the jacket is offered to the next person in
+line.
+
+**Why it survived every test.** `tests/support/fake-provider.ts` recorded an idempotency key
+only inside its success branch, so a rejected capture never stored one and the retry worked in
+simulation. The harness modelled replay-on-success and not replay-on-error, and the existing
+test *"leaves the reservation payable and never creates a second intent"* — which walks this
+exact sequence — passed on a path the real API would have failed. Recorded separately as T-4.
+
+**Why the key was wrong rather than the state machine.** A stable key is correct for the case
+it was written for: an **ambiguous** result, where replaying the key is what stops a second
+charge. It is wrong for a **definite** failure, after which the state machine deliberately
+permits another attempt. The code already distinguished the two —
+`defer_payment_operation` for ambiguous, `release_capture_claim` for definite — and the key
+simply did not follow that distinction.
+
+**The correction.** The stored `payment_operations.idempotency_key` is now the single source
+of truth rather than a value recomputed at each call site:
+
+1. `claim_payment_capture` reads the key back with `RETURNING` instead of deriving it, so a
+   rotation survives into the next attempt. Its `already_claimed` branch reads the stored key
+   too, rather than returning a recomputed one.
+2. `release_capture_claim` rotates the key to `capture:<reservation_id>:<attempts+1>` **only**
+   on the release-to-`HELD` path. `attempts` is monotonic, so successive rotations cannot
+   collide. The out-of-time path does not rotate, because no further capture will happen.
+3. Nothing changes on the ambiguous path. `defer_payment_operation` leaves the key alone and
+   recovery replays it exactly as before — `claim_recovery_tasks` already returned the key
+   from the row, so the rotation reaches every path that captures.
+
+**What I rejected.** Refusing the early claim when `payments.status` is not `requires_capture`
+looks like the tidier fix and is not safe: that column is only as fresh as the last webhook,
+and the browser calls `pay` immediately after `confirmPayment`, usually before
+`amount_capturable_updated` has arrived. Gating on it would refuse the primary success path.
+
+**The test proving the correction.** The existing test in `tests/stripe/payments.test.ts`
+becomes the regression test once the harness models Stripe properly, with one assertion added
+to pin the mechanism rather than only the outcome. Both were **run against the pre-fix
+function** on the live database to confirm they fail:
+
+```
+AssertionError: expected 'capture:c32b10d7-…' not to be 'capture:c32b10d7-…'
+```
+
+and, with that assertion removed so the behaviour itself is visible:
+
+```
+AssertionError: expected 'failed' to be 'sold'
+```
+
+The second is the customer: valid card, twenty minutes left, refused.
+
+### RQ-2 · Restock had no way to tell a retry from a second request
+
+**Severity:** medium (contained by the stock cap in this configuration; not in general) ·
+**Found by:** **the assessing team's question**, reproduced and corrected by me ·
+**Commit:** `fix: make restock recognise a retried request`
+
+**The question.** *"I press Restock, my internet drops before the answer comes back, and I
+press it again. There are 3 jackets in the box. How many can your app sell?"*
+
+**The answer is three**, and it was worth working out why. The first transaction had already
+committed — only its response was lost — so the second press meets three existing units
+against `max_units = 3` and is refused with `QH001`. HR-4's ceiling absorbs it.
+
+**But it absorbs it by coincidence.** The button sends 3 and the cap is 3, so a retry is
+refused by the ceiling rather than recognised as a retry. Raise `max_units` to 6 because six
+jackets are genuinely arriving, and the same double press inserts three more units for stock
+that does not exist. The ceiling defends the quantity; nothing defended the *identity* of the
+request.
+
+**The correction.** `restock_inventory` takes an optional `p_request_id`, and refuses one it
+has already applied with `QH002`, which the Edge Function returns as HTTP 409
+`already_applied`. The check sits under the product row lock the function already takes — so
+two simultaneous retries of the same press serialise, and the second re-reads after the first
+commits — with a partial unique index on `audit_logs.request_id` as the backstop if that lock
+is ever removed. Same shape as the stock cap directly above it.
+
+It rides on the audit row restock already writes rather than a table of its own: that row
+exists exactly once per applied restock, which is precisely the thing being deduplicated.
+
+The identifier names the administrator's *intent*, not the HTTP attempt. The dashboard holds
+it across a failed attempt and clears it once the server has answered, so pressing again after
+a dropped connection is a retry of the same restock, while pressing again after a successful
+one is a new restock — which the cap then judges on its own terms.
+
+**The tests proving the correction.** Two in `tests/db/allocation.test.ts`, both with
+`max_units` raised to 6 so that what refuses is the replay check and not the ceiling: a
+sequential replay of the same request id is refused with `QH002` while a different id still
+succeeds, and two simultaneous calls carrying the *same* id on separate connections produce
+one restock and one `QH002`.
+
+### Raised in the same review and not corrected
+
+The third question — *"Resend is down for one minute, right when the first three links go
+out"* — did not find a new defect, but it did find documentation that papers over a real
+trade-off. `notify.ts` has one failure path: anything that is not a 2xx throws, and the catch
+marks the notification `failed`, which `claim_pending_notifications` never selects again. The
+README describes this as *"a message that the provider rejects is marked failed and not
+retried at all"*, which is accurate for a rejection and misleading for an outage. A one-minute
+Resend failure permanently drops those links; the holds then lapse on schedule and the jackets
+go to the next three people.
+
+No money or inventory invariant is involved, which is what that README sentence was defending,
+but "does not touch inventory" is too strong: three jackets sit unsellable for the full thirty
+minutes and three customers lose their turn. The correction is to retry on 5xx and transport
+failures by leaving the row `pending` and backing off `next_attempt_at` — the lease column
+added in Phase 7 is already there — and to reserve `failed` for a 4xx rejection. It is
+recorded here rather than fixed because it needs its own regression test against a provider
+stub that can distinguish the two, and I would rather it be listed accurately than fixed in a
+hurry.
+
+---
+
 ## Defects in the tests themselves
 
 Worth recording separately: a test that passes for the wrong reason is more dangerous than
@@ -1042,3 +1245,18 @@ the test now genuinely fails if any function drops its `search_path` pin.
 but a single `Client` is not a concurrency primitive, and relying on that queueing in a suite
 whose entire purpose is proving concurrency safety is exactly the wrong habit. Replaced with
 one query. Caught by chasing a deprecation warning rather than ignoring it.
+
+### T-4 · The payment harness modelled only half of Stripe's idempotency
+
+`FakePaymentProvider.captureIntent` stored an idempotency key only when a capture succeeded.
+Stripe stores the first response for a key and replays it on reuse **whether it succeeded or
+failed**, so the harness was permissive in exactly the direction that hides a bug: a capture
+rejected under some key could be retried under the same key and would quietly work.
+
+That is what let RQ-1 live. The test walking that sequence — authorise late, retry with time
+remaining — passed, and could only ever have passed, because the fake forgot the failure the
+real API remembers. The fake now caches rejections per key and replays them, which makes the
+defect reproducible and the fix verifiable.
+
+A simulated provider is only evidence to the extent that it is wrong in the *safe* direction.
+This one was wrong in the other one.

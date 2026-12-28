@@ -936,6 +936,126 @@ success   Browser
 The full suite — 140 integration tests against a real PostgreSQL, 20 browser tests, lint,
 types, and the bundle-secret scan — passes on a clean machine that is not mine.
 
+## Phase 10 — second-round technical review
+
+Two corrections (RQ-1, RQ-2 in `docs/AI-REVIEW.md`), each run against the pre-fix code first.
+
+**Environment note.** `supabase start` could not pull `public.ecr.aws/supabase/postgrest:v17.2`
+on this machine — the tag no longer resolves. The database tests need PostgreSQL and separate
+connections, not PostgREST, so the stack was started with that service and the other
+non-database containers excluded. Every migration applied, and the suites below ran against a
+real local PostgreSQL 17 exactly as in earlier phases. Nothing here was run against a mock.
+
+```
+$ supabase start -x postgrest,storage-api,imgproxy,studio,edge-runtime,logflare,vector,supavisor,mailpit,pgbouncer
+Applying migration 20261227030000_stock_cap.sql...
+Applying migration 20261228100000_restock_request_id.sql...
+Applying migration 20261228100100_capture_key_rotation.sql...
+Seeding data from supabase/seed.sql...
+Started supabase local development setup.
+```
+
+### The first run failed, and the failure was the project's own guard
+
+```
+$ npm run test:db
+
+ FAIL  tests/db/invariants.test.ts > exposes only the RLS predicate to authenticated callers
+AssertionError: expected [ 'is_admin', …(2) ] to deeply equal [ 'is_admin', 'server_now' ]
+
+  [
+    "is_admin",
++   "restock_inventory",
+    "server_now",
+  ]
+
+ Test Files  1 failed | 3 passed (4)
+      Tests  2 failed | 70 passed (72)
+```
+
+`restock_inventory` gained a parameter, so the migration dropped and recreated it — and
+Supabase's default privileges grant `EXECUTE` on a newly created function in `public` to
+`anon` and `authenticated`. Revoking from `public` alone does not undo that. This is exactly
+why every migration in this repository re-asserts the whole privilege block rather than
+granting piecemeal; the new migrations did not, and the privilege test caught it before the
+commit. Both now re-assert it.
+
+### After the correction
+
+```
+$ supabase db reset && npm run test:db
+
+ Test Files  4 passed (4)
+      Tests  72 passed (72)
+   Duration  3.69s
+```
+
+```
+$ npm run test:stripe
+
+ Test Files  4 passed (4)
+      Tests  66 passed (66)
+   Duration  3.02s
+```
+
+### RQ-1 run against the pre-fix function
+
+The rotation was removed from `release_capture_claim` on the live database, leaving everything
+else in place, and the test that walks the sequence was run again.
+
+```
+$ npx vitest run tests/stripe/payments.test.ts -t 'never creates a second intent'
+
+ FAIL  [simulated] payment flow > a card that fails >
+       leaves the reservation payable and never creates a second intent
+AssertionError: expected 'capture:c32b10d7-ac12-4229-affb-b1831…' not to be
+                         'capture:c32b10d7-ac12-4229-affb-b1831…'
+```
+
+With that assertion temporarily removed so the behaviour itself is visible rather than the
+mechanism:
+
+```
+AssertionError: expected 'failed' to be 'sold'
+
+Expected: "sold"
+Received: "failed"
+```
+
+That is the customer in the reviewer's question: valid card, twenty minutes remaining,
+refused. The database was reset afterwards to restore the shipped function.
+
+### Full verification from a clean database
+
+```
+$ supabase db reset
+Finished supabase db reset on branch main.
+
+$ npm run verify
+
+> eslint .
+> tsc --noEmit
+> vitest run
+
+ Test Files  9 passed (9)
+      Tests  144 passed (144)
+   Duration  5.39s
+```
+
+**144 passed · 0 failed · 0 skipped.** Lint and strict type checking clean.
+
+### Not run in this phase
+
+- **Playwright.** The browser suite needs PostgREST and the Edge Functions runtime, both
+  excluded above because the PostgREST image would not pull. No browser test was executed in
+  this phase and none is claimed.
+- **Real Stripe.** `scripts/verify-stripe.mjs` was not re-run. RQ-1's correction rests on
+  Stripe's documented idempotency semantics — that the stored response for a key is replayed
+  whether it succeeded or failed — and on the harness now modelling that. It has **not** been
+  re-confirmed against the live test-mode API since the change.
+- **The Resend failure path.** Diagnosed and recorded in `docs/AI-REVIEW.md` under Phase 10,
+  not corrected and not tested.
+
 ## Not yet run
 
 Still **not** claimed to pass anywhere:

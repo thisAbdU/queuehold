@@ -46,10 +46,23 @@ unit. A fourth sale has nowhere to live. Fifty concurrent allocators on fifty se
 PostgreSQL connections produce exactly three reservations — and they would even with every
 TypeScript guard deleted.
 
+**And there cannot be a fourth jacket to begin with.** `products.max_units` is the ceiling,
+checked inside `restock_inventory` under the product row lock, so two administrators
+restocking at the same instant still produce three jackets rather than six. The button that
+disables itself once the stock is in is a courtesy; the refusal is in the database.
+
+**A restock whose answer was lost is not a second restock.** The transaction commits
+server-side even when the response never arrives, so the browser sends an identifier it keeps
+across retries and `restock_inventory` refuses one it has already applied — checked under the
+same product lock, with a unique index as the backstop. The ceiling bounds the quantity; this
+bounds the identity of the request.
+
 **It cannot charge anyone twice.** `payments.reservation_id` is a plain unique key, so a
-reservation can never acquire a second PaymentIntent. Every Stripe call carries an
-idempotency key derived from the reservation id, so a replay after a crash returns the same
-object rather than making a new one.
+reservation can never acquire a second PaymentIntent. Every Stripe call carries a stored
+idempotency key, so replaying an *ambiguous* outcome returns the same object rather than
+making a new one. A *definite* failure is the opposite case — the reservation goes back to
+`HELD` so the customer can try again, and the key is rotated, because Stripe replays a stored
+error for a reused key just as faithfully as a stored success.
 
 **The deadline has one rule.** A capture claim succeeds if and only if
 `now() < reservations.expires_at`, evaluated in the database under a row lock.
@@ -188,7 +201,7 @@ is server-side and admin-only, and the tests assert the 1800-second default.
 npm run verify         # lint + typecheck + integration tests
 npm run lint           # ESLint
 npm run typecheck      # TypeScript, strict
-npm test               # 140 integration tests against real local PostgreSQL
+npm test               # 144 integration tests against real local PostgreSQL
 npm run test:db        # database and concurrency only
 npm run test:stripe    # payments, webhooks, recovery, worker
 npx playwright test    # 20 browser tests (+3 gated on real Stripe)
@@ -233,8 +246,12 @@ Evidence, with what was and was not run: **[docs/TEST-RESULTS.md](docs/TEST-RESU
   forgeable leading one). Fine for this assessment, not a substitute for an edge WAF.
 - Notification delivery is leased, not transactional. A deliverer that dies between handing
   a message to the provider and recording the outcome will retry after the 60-second lease,
-  so the guarantee is at-least-once; a message that the provider *rejects* is marked
-  `failed` and not retried at all. Neither touches money or inventory.
+  so the guarantee is at-least-once. A delivery the provider does not accept is marked
+  `failed` and **never retried** — and `notify.ts` cannot presently tell a rejected address
+  from an outage, so a minute of provider downtime drops those links permanently. No money
+  or inventory invariant is involved, but the holds then lapse on schedule and three
+  customers lose their turn, so this is a real cost rather than a cosmetic one. Recorded in
+  [docs/AI-REVIEW.md](docs/AI-REVIEW.md) under Phase 10.
 - Email delivery is simulated unless `RESEND_API_KEY` is set. The dashboard always says which.
 - Stripe's Payment Element shows Bank and Klarna tabs even though the PaymentIntent is
   card-only. Stripe **rejects** a non-card confirmation server-side (verified), so this is
