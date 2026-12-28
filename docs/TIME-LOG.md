@@ -3,13 +3,13 @@
 **Developer:** Abdulfetah  
 **Development period:** December 25–27, 2026  
 **Development approach:** AI-assisted full-stack development using Claude Code  
-**Recorded development duration:** 8 hours and 28 minutes
+**Recorded development duration:** 9 hours and 15 minutes
 
 ## Overview
 
 I completed this project using an AI-first development approach, with Claude Code as my development assistant throughout the implementation process.
 
-I structured the development into nine phases, covering research, architecture, database implementation, payment integration, background processing, frontend development, testing, code review, and deployment.
+I structured the development into ten phases, covering research, architecture, database implementation, payment integration, background processing, frontend development, testing, code review, deployment, and a post-deployment correction.
 
 Each phase included a review checkpoint to evaluate the implementation against the project requirements before proceeding. Particular attention was given to concurrency, inventory allocation, payment consistency, reservation expiration, webhook idempotency, and application reliability.
 
@@ -182,6 +182,30 @@ passes on all three jobs once pinned.
 
 ---
 
+## Phase 9 — Post-deployment Correction
+
+| Activity | Duration | Notes |
+|---|---:|---|
+| Investigating the restock behaviour | 6 min | Reproduced on the deployment, inventory and queue state inspected directly |
+| Stock ceiling implementation | 12 min | `products.max_units`, enforced inside `restock_inventory` under the product row lock |
+| Error handling and interface | 8 min | SQLSTATE preserved through the Edge Function as HTTP 409; the dashboard disables the action at the ceiling |
+| Regression testing | 11 min | Sequential refusal and two simultaneous restocks on separate connections |
+| Redeployment and documentation | 10 min | Migration applied to the hosted database, functions and frontend redeployed |
+| **Total** | **47 min** | |
+
+I identified this finding by using the deployed application rather than by reading the code:
+restocking twice produced six jackets and six reservations. No overselling had occurred —
+six units existed, each with exactly one reservation and one payment — but the scenario
+describes three jackets, and a reader checking the stated invariant against six live
+reservations would reasonably conclude it had failed.
+
+I treated this as a defect in the system rather than in the demonstration. The ceiling is
+now enforced by the database, inside the same transaction and row lock that inserts the
+units, so two simultaneous restocks produce three jackets rather than six. Recorded as HR-4
+in `docs/AI-REVIEW.md`.
+
+---
+
 ## Development Time Summary
 
 | Phase | Duration |
@@ -195,7 +219,8 @@ passes on all three jobs once pinned.
 | Phase 6 — Code review and reliability improvements | 47 min |
 | Phase 7 — Final review and re-verification | 32 min |
 | Phase 8 — Deployment | 1h 35m |
-| **Total recorded development duration** | **8h 28m** |
+| Phase 9 — Post-deployment correction | 47 min |
+| **Total recorded development duration** | **9h 15m** |
 
 ## Final Verification Summary
 
@@ -205,7 +230,7 @@ passes on all three jobs once pinned.
 | Browser tests in the final verification suite | 23 |
 | Real Stripe reconciliation verification | 1 |
 | Comprehensive code review passes | 2 |
-| Development phases | 9 |
+| Development phases | 10 |
 
 ## Development Approach and AI Usage
 
@@ -219,4 +244,4 @@ The project was developed using the requested technology stack of React, TypeScr
 
 The resulting implementation is supported by automated tests, reproducible verification procedures, technical documentation, and real Stripe test-environment evidence.
 
-**Total recorded AI-assisted development duration: 8 hours and 28 minutes.**
+**Total recorded AI-assisted development duration: 9 hours and 15 minutes.**

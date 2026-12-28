@@ -24,6 +24,8 @@ export interface Product {
   price_minor: number
   currency: string
   reservation_ttl_seconds: number
+  /** Hard ceiling on physical units. The database refuses a restock past it. */
+  max_units: number
 }
 
 export interface Customer {

@@ -90,3 +90,4 @@ begin
   insert into public.admin_users (user_id) values (v_admin) on conflict (user_id) do nothing;
 end;
 $$;
+ 

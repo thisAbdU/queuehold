@@ -33,7 +33,7 @@ Ten tables. The ones that carry the business rules:
 
 | table | role |
 |---|---|
-| `products` | price in integer minor units, currency, and the reservation TTL (default 1800s) |
+| `products` | price in integer minor units, currency, the reservation TTL (default 1800s) and `max_units`, the ceiling on physical stock (default 3) |
 | `inventory_units` | **one row per physical jacket**, not a counter |
 | `waitlist_entries` | FIFO order from a database-generated `position` identity |
 | `reservations` | the state machine; holds only the SHA-256 of the purchase token |
@@ -129,6 +129,10 @@ becomes payable, not when the row was created.
   backstop if that lock is ever removed.
   *ponytail: one lock per product is ample for a single SKU; shard per unit only if a single
   product ever needs genuinely parallel allocation throughput.*
+- **Restock** takes the same product lock *before* counting existing units, so the count it
+  checks `max_units` against cannot go stale between the read and the insert. Two
+  simultaneous restocks of three produce three jackets: the second blocks, re-counts, and is
+  refused with `QH001`, which the Edge Function returns as HTTP 409.
 - **Capture and expiry** contend for the same `reservations` row lock. Whichever transaction
   wins leaves the row out of `HELD`, so the loser's predicate can no longer be true. There is
   no window between the two checks.
