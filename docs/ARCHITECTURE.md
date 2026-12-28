@@ -29,11 +29,12 @@ would be refunding to avoid overselling — which is not an overselling control.
 
 ## Database design
 
-Ten tables. The ones that carry the business rules:
+Twelve tables:
 
 | table | role |
 |---|---|
 | `products` | price in integer minor units, currency, the reservation TTL (default 1800s) and `max_units`, the ceiling on physical stock (default 3) |
+| `customers` | the people in the queue; email and name, nothing payment-related |
 | `inventory_units` | **one row per physical jacket**, not a counter |
 | `waitlist_entries` | FIFO order from a database-generated `position` identity |
 | `reservations` | the state machine; holds only the SHA-256 of the purchase token |
@@ -43,6 +44,7 @@ Ten tables. The ones that carry the business rules:
 | `notifications` | durable delivery record; the only place the plaintext link exists |
 | `audit_logs` | append-only activity feed; `ALERT.*` actions need a human |
 | `rate_limits` | fixed-window counters for public endpoints |
+| `admin_users` | which `auth.users` rows are administrators; the lookup behind `is_admin()` |
 
 ### The invariants, as constraints
 
@@ -116,7 +118,7 @@ Inventory moves `AVAILABLE → HELD → SOLD`, or `HELD → AVAILABLE` on a conf
 | flow | tx 1 — claim | no transaction — Stripe | tx 2 — finalise |
 |---|---|---|---|
 | allocate | lock product, take units + queue heads, create `CREATING` reservations, write `create_payment_intent` ops and notifications | `POST /v1/payment_intents`, idempotency key `pi_create:<reservation_id>` | `activate_reservation`: persist intent, state `HELD`, `expires_at = now() + ttl` |
-| capture | `claim_payment_capture` → `CAPTURING`, write `capture` op | `POST /v1/payment_intents/:id/capture`, key `capture:<reservation_id>` | `finalize_sale` → `SOLD`, unit `SOLD`, queue entry `PURCHASED` |
+| capture | `claim_payment_capture` → `CAPTURING`, write `capture` op | `POST /v1/payment_intents/:id/capture`, under the key stored on that op | `finalize_sale` → `SOLD`, unit `SOLD`, queue entry `PURCHASED` |
 | expire | `claim_reservation_expiry` → `CLOSING`, write `cancel` op | `POST /v1/payment_intents/:id/cancel`, key `cancel:<reservation_id>` | `finalize_cancellation` → `EXPIRED`, unit `AVAILABLE`, then allocate again |
 
 `expires_at` is set in **tx 2**, not tx 1. The thirty minutes start when the link first
@@ -132,7 +134,10 @@ becomes payable, not when the row was created.
 - **Restock** takes the same product lock *before* counting existing units, so the count it
   checks `max_units` against cannot go stale between the read and the insert. Two
   simultaneous restocks of three produce three jackets: the second blocks, re-counts, and is
-  refused with `QH001`, which the Edge Function returns as HTTP 409.
+  refused with `QH001`, which the Edge Function returns as HTTP 409. The optional
+  `p_request_id` is checked under that same lock and refused with `QH002` if already applied,
+  so a restock whose *response* was lost is recognised as a retry rather than repeated; a
+  partial unique index on `audit_logs.request_id` is the backstop.
 - **Capture and expiry** contend for the same `reservations` row lock. Whichever transaction
   wins leaves the row out of `HELD`, so the loser's predicate can no longer be true. There is
   no window between the two checks.
@@ -174,9 +179,20 @@ in-time customer occasionally loses their hold, and their authorisation is voide
 
 ## Recovery and reconciliation
 
-Every external call is preceded by a committed `payment_operations` row carrying a **stable**
+Every external call is preceded by a committed `payment_operations` row carrying its
 idempotency key. A crash between tx 1 and tx 2 leaves that row `pending`, and the recovery
 worker resolves it by *querying Stripe for the existing object* — never by creating a new one.
+
+The key is **stable across a replay and rotated across a retry**, and the difference is the
+whole point. An *ambiguous* outcome must be replayed under the same key, which is what makes
+a capture that may already have happened a no-op at Stripe rather than a second charge. A
+*definite* failure is the opposite: the reservation returns to `HELD` so the customer can try
+again, and that attempt is a new request. Stripe stores the first response for a key and
+replays it on reuse — **errors included** — so reusing the key there would answer the retry
+with the earlier failure and keep doing so until the hold lapsed. `release_capture_claim`
+rotates the key on exactly that path and nowhere else; `defer_payment_operation`, which
+handles the ambiguous case, leaves it alone. The stored value on the row is the single source
+of truth, so a rotation reaches every path that captures.
 
 Stripe retains v1 idempotency keys for **24 hours**, which comfortably covers a 30-minute
 reservation. An operation older than that window is **quarantined** for human review rather
@@ -283,7 +299,7 @@ notification delivery is broken.
 | stage | what it does |
 |---|---|
 | expirations | `claim_due_expirations` (FOR UPDATE SKIP LOCKED) → cancel each authorisation → release only on confirmation |
-| recovery | `claim_recovery_tasks` → replay interrupted creations, captures and cancellations using their stable idempotency keys |
+| recovery | `claim_recovery_tasks` → replay interrupted creations, captures and cancellations under the keys stored on their operation rows |
 | events | `claim_stuck_events` → re-handle webhook events whose handler died mid-flight |
 | reallocation | offer confirmed-released jackets to the next people in line and arm their links |
 | housekeeping | `close_settled_operations` closes operations their reservation has outgrown |
